@@ -23,12 +23,18 @@ function M.stop()
   end
 end
 
-function M.start(emit)
+function M.start(emit, on_failure)
   local uis = vim.api.nvim_list_uis()
   if #uis == 0 then
+    if on_failure then
+      on_failure("Live video requires an attached Neovim UI.")
+    end
     return
   end
   local function warn(reason)
+    if on_failure then
+      on_failure(reason)
+    end
     vim.schedule(function()
       vim.notify("Replay is recording editor events only. " .. reason, vim.log.levels.WARN)
     end)

@@ -5,10 +5,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rmpv::Value;
 use ropey::Rope;
+use serde::Serialize;
 use tempfile::NamedTempFile;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{self, JoinHandle};
 
+use crate::live_video::{LiveOptions, LiveVideo, Update};
 use crate::protocol::{
     Buffer, ChunkHeader, CursorPosition, EditorMetadata, Event, HEADER_SIZE, Header,
     MAX_CHUNK_BYTES, PushEvent, ReplayInfo, SeekEntry, Snapshot, TimedEvent, invalid_data, pack,
@@ -21,9 +23,23 @@ const KEYFRAME_CHUNKS: usize = 5;
 const KEYFRAME_NS: u64 = CHUNK_NS * KEYFRAME_CHUNKS as u64;
 
 pub(crate) struct Recording {
-    events: mpsc::Sender<QueuedEvent>,
-    writer: JoinHandle<io::Result<ReplayInfo>>,
+    events: mpsc::Sender<Input>,
+    writer: JoinHandle<io::Result<StoppedRecording>>,
     started: Instant,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct StoppedRecording {
+    #[serde(flatten)]
+    pub replay: ReplayInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_error: Option<String>,
+}
+
+enum Input {
+    Event(QueuedEvent),
+    VideoTick(u64),
+    VideoCancel(String),
 }
 
 struct QueuedEvent {
@@ -33,13 +49,23 @@ struct QueuedEvent {
     reply: Option<oneshot::Sender<io::Result<()>>>,
 }
 
+struct PreparedEvent {
+    timestamp_ns: u64,
+    bytes: Vec<u8>,
+    visual: Option<Event>,
+}
+
 impl Recording {
     pub async fn start(
         path: PathBuf,
         metadata: EditorMetadata,
         snapshot: Snapshot,
+        video: Option<LiveOptions>,
     ) -> io::Result<Self> {
-        let (events, mut input) = mpsc::channel::<QueuedEvent>(QUEUE_CAPACITY);
+        if video.as_ref().is_some_and(|video| video.output == path) {
+            return Err(invalid_data("recording and video paths must differ"));
+        }
+        let (events, mut input) = mpsc::channel(QUEUE_CAPACITY);
         let (ready, initialized) = oneshot::channel();
         let started = Instant::now();
         let writer = task::spawn_blocking(move || {
@@ -55,10 +81,40 @@ impl Recording {
                     "client disconnected before recording started",
                 ));
             }
-            while let Some(queued) = input.blocking_recv() {
+            let mut video = video.map(LiveVideo::start).transpose();
+            let mut ended = false;
+            while let Some(message) = input.blocking_recv() {
+                let queued = match message {
+                    Input::Event(event) => event,
+                    Input::VideoTick(timestamp) => {
+                        send_video(&mut video, Update::Tick(timestamp));
+                        continue;
+                    }
+                    Input::VideoCancel(reason) => {
+                        if matches!(video, Ok(Some(_))) {
+                            video = Err(io::Error::other(reason));
+                        }
+                        continue;
+                    }
+                };
                 match writer.prepare(queued.timestamp_ns, queued.timestamp_explicit, queued.event) {
-                    Ok((timestamp_ns, bytes)) => {
+                    Ok(PreparedEvent {
+                        timestamp_ns,
+                        bytes,
+                        visual,
+                    }) => {
                         writer.append(timestamp_ns, &bytes)?;
+                        match visual {
+                            Some(Event::RecordingEnd) => ended = true,
+                            Some(event) => send_video(
+                                &mut video,
+                                Update::Visual(TimedEvent {
+                                    timestamp_ns,
+                                    event,
+                                }),
+                            ),
+                            None => {}
+                        }
                         if let Some(reply) = queued.reply {
                             let _ = reply.send(Ok(()));
                         }
@@ -84,7 +140,16 @@ impl Recording {
                 };
                 return Err(io::Error::new(cause.kind(), format!("{cause}. {location}")));
             }
-            Ok(info)
+            let video_error = match video {
+                Ok(Some(video)) if ended => video.finish(info.duration_ns).err(),
+                Ok(Some(_)) => Some(invalid_data("live video recording was interrupted")),
+                Ok(None) => None,
+                Err(error) => Some(error),
+            };
+            Ok(StoppedRecording {
+                replay: info,
+                video_error: video_error.map(|error| error.to_string()),
+            })
         });
         initialized.await.map_err(io::Error::other)??;
         Ok(Self {
@@ -104,15 +169,13 @@ impl Recording {
         let timestamp_ns = event
             .timestamp_ns
             .unwrap_or_else(|| self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-        self.events
-            .send(QueuedEvent {
-                timestamp_ns,
-                timestamp_explicit: event.timestamp_ns.is_some(),
-                event: event.event,
-                reply,
-            })
-            .await
-            .map_err(|_| io::Error::other("recording writer stopped"))?;
+        self.send(Input::Event(QueuedEvent {
+            timestamp_ns,
+            timestamp_explicit: event.timestamp_ns.is_some(),
+            event: event.event,
+            reply,
+        }))
+        .await?;
         if let Some(ack) = ack {
             return ack
                 .await
@@ -121,9 +184,32 @@ impl Recording {
         Ok(())
     }
 
-    pub async fn stop(self) -> io::Result<ReplayInfo> {
+    pub async fn video_tick(&self, timestamp_ns: u64) -> io::Result<()> {
+        self.send(Input::VideoTick(timestamp_ns)).await
+    }
+
+    pub async fn cancel_video(&self, reason: String) -> io::Result<()> {
+        self.send(Input::VideoCancel(reason)).await
+    }
+
+    async fn send(&self, message: Input) -> io::Result<()> {
+        self.events
+            .send(message)
+            .await
+            .map_err(|_| io::Error::other("recording writer stopped"))
+    }
+
+    pub async fn stop(self) -> io::Result<StoppedRecording> {
         drop(self.events);
         self.writer.await.map_err(io::Error::other)?
+    }
+}
+
+fn send_video(video: &mut io::Result<Option<LiveVideo>>, update: Update) {
+    if let Ok(Some(worker)) = video
+        && let Err(error) = worker.send(update)
+    {
+        *video = Err(error);
     }
 }
 
@@ -207,7 +293,7 @@ impl<W: Write + Seek> Writer<W> {
         timestamp_ns: u64,
         timestamp_explicit: bool,
         event: Event,
-    ) -> io::Result<(u64, Vec<u8>)> {
+    ) -> io::Result<PreparedEvent> {
         let previous_ns = self.header.duration_ns;
         if timestamp_explicit && timestamp_ns < previous_ns {
             return Err(invalid_data("event timestamps must be nondecreasing"));
@@ -221,8 +307,20 @@ impl<W: Write + Seek> Writer<W> {
         if bytes.len() > MAX_CHUNK_BYTES - 5 {
             return Err(invalid_data("event exceeds replay chunk size limit"));
         }
-        self.shadow.apply(timed.event)?;
-        Ok((timestamp_ns, bytes))
+        let visual = match timed.event {
+            event @ (Event::UiRedraw { .. } | Event::KeyPress { .. } | Event::RecordingEnd) => {
+                Some(event)
+            }
+            event => {
+                self.shadow.apply(event)?;
+                None
+            }
+        };
+        Ok(PreparedEvent {
+            timestamp_ns,
+            bytes,
+            visual,
+        })
     }
 
     fn append(&mut self, timestamp_ns: u64, bytes: &[u8]) -> io::Result<()> {
@@ -503,14 +601,155 @@ fn rope_lines(text: &Rope) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn video_options(path: &Path) -> LiveOptions {
+        rmpv::ext::from_value(Value::Map(vec![
+            ("output".into(), path.to_str().unwrap().into()),
+            ("keystrokes".into(), true.into()),
+        ]))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg and a monospace font"]
+    async fn live_video_matches_offline_frames() -> io::Result<()> {
+        use crate::{export, player::Player};
+
+        let temp = tempfile::tempdir()?;
+        let replay = temp.path().join("session.nvimreplay");
+        let live = temp.path().join("live.mkv");
+        let offline = temp.path().join("offline.mkv");
+        let recording = Recording::start(
+            replay.clone(),
+            EditorMetadata::default(),
+            Snapshot::default(),
+            Some(video_options(&live)),
+        )
+        .await?;
+        let event = |timestamp_ns, event| PushEvent {
+            timestamp_ns: Some(timestamp_ns),
+            event,
+        };
+        let redraw = |events: Value| Event::UiRedraw { events };
+        let to_value = |value| rmpv::ext::to_value(value).unwrap();
+        let key = |key: &str| Event::KeyPress { key: key.into() };
+        recording.push(event(0, key("d")), true).await?;
+        recording
+            .push(
+                event(
+                    5_000_000,
+                    redraw(
+                        rmpv::ext::to_value((
+                            ("grid_resize", (1, 80, 25)),
+                            ("grid_cursor_goto", (1, 0, 0)),
+                            ("flush",),
+                        ))
+                        .unwrap(),
+                    ),
+                ),
+                true,
+            )
+            .await?;
+        recording.video_tick(250_000_000).await?;
+        recording
+            .push(
+                event(
+                    250_000_000,
+                    redraw(to_value((("grid_cursor_goto", (1, 0, 8)), ("flush",)))),
+                ),
+                true,
+            )
+            .await?;
+        recording.push(event(250_000_000, key("w")), true).await?;
+        for timestamp in [500_000_000, 750_000_000, 1_000_000_000, 1_250_000_000] {
+            recording.video_tick(timestamp).await?;
+        }
+        let end = 1_277_000_000;
+        recording
+            .push(
+                event(
+                    end,
+                    redraw(to_value((("grid_cursor_goto", (1, 3, 8)), ("flush",)))),
+                ),
+                true,
+            )
+            .await?;
+        recording
+            .push(event(end, Event::RecordingEnd), true)
+            .await?;
+
+        assert!(!live.exists());
+        assert_eq!(recording.stop().await?.video_error, None);
+        let player = Player::open(&replay)?;
+        let options =
+            rmpv::ext::from_value(Value::Map(vec![("keystrokes".into(), true.into())])).unwrap();
+        export::render(&player, &offline, &options, |_| {})?;
+
+        let hashes = |path: &Path| -> io::Result<Vec<u8>> {
+            let output = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(path)
+                .args(["-f", "framemd5", "pipe:1"])
+                .output()?;
+            assert!(output.status.success());
+            Ok(output.stdout)
+        };
+        let live_hashes = hashes(&live)?;
+        assert_eq!(live_hashes, hashes(&offline)?);
+        assert_eq!(
+            String::from_utf8(live_hashes)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .count(),
+            78
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a monospace font"]
+    async fn an_existing_video_leaves_the_replay_available() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let replay = temp.path().join("session.nvimreplay");
+        let video = temp.path().join("session.mp4");
+        std::fs::write(&video, b"keep this")?;
+        let recording = Recording::start(
+            replay.clone(),
+            EditorMetadata::default(),
+            Snapshot::default(),
+            Some(video_options(&video)),
+        )
+        .await?;
+        recording
+            .push(
+                PushEvent {
+                    timestamp_ns: Some(10),
+                    event: Event::RecordingEnd,
+                },
+                true,
+            )
+            .await?;
+        assert_eq!(
+            recording.stop().await?.video_error.as_deref(),
+            Some("video output already exists")
+        );
+        assert_eq!(std::fs::read(&video)?, b"keep this");
+        assert_eq!(crate::player::Player::open(&replay)?.info().duration_ns, 10);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn writer_reports_invalid_edits_without_mutating_recording() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("test.nvimreplay");
-        let recording =
-            Recording::start(path.clone(), EditorMetadata::default(), Snapshot::default())
-                .await
-                .unwrap();
+        let recording = Recording::start(
+            path.clone(),
+            EditorMetadata::default(),
+            Snapshot::default(),
+            None,
+        )
+        .await
+        .unwrap();
         let event = |timestamp_ns, event| PushEvent {
             timestamp_ns: Some(timestamp_ns),
             event,
@@ -550,7 +789,7 @@ mod tests {
             )
             .await;
         assert_eq!(invalid_edit.unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert_eq!(recording.stop().await.unwrap().duration_ns, 5);
+        assert_eq!(recording.stop().await.unwrap().replay.duration_ns, 5);
         let player = crate::player::Player::open(&path).unwrap();
         assert_eq!(
             player.seek(5).unwrap().snapshot.buffers[&7].lines,
@@ -562,10 +801,14 @@ mod tests {
     async fn publishing_refuses_to_overwrite_a_file_created_during_recording() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("test.nvimreplay");
-        let recording =
-            Recording::start(path.clone(), EditorMetadata::default(), Snapshot::default())
-                .await
-                .unwrap();
+        let recording = Recording::start(
+            path.clone(),
+            EditorMetadata::default(),
+            Snapshot::default(),
+            None,
+        )
+        .await
+        .unwrap();
         std::fs::write(&path, b"keep this").unwrap();
         assert_eq!(
             recording.stop().await.unwrap_err().kind(),

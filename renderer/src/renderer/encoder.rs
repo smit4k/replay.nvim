@@ -117,7 +117,7 @@ impl VideoEncoder {
         Ok(encoder)
     }
 
-    pub fn write_frame(&mut self, frame: RgbaFrame<'_>, last: bool) -> io::Result<()> {
+    pub fn write_frame(&mut self, frame: RgbaFrame<'_>, force_packet: bool) -> io::Result<()> {
         if (frame.width, frame.height) != (self.width, self.height)
             || frame.pixels.len() != self.frame_bytes
         {
@@ -131,8 +131,8 @@ impl VideoEncoder {
             .stdin
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "FFmpeg stdin closed"))?;
-        // The last packet tells FFmpeg how long to hold a still frame at the end.
-        if (!frame.reused || self.next_frame == 0 || last)
+        // Forced packets let FFmpeg advance through still frames during capture and at EOF.
+        if (!frame.reused || self.next_frame == 0 || force_packet)
             && let Err(error) =
                 rgba_pipe::write_frame(stdin, frame.pixels, self.next_frame, self.fps)
         {

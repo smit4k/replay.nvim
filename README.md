@@ -31,6 +31,15 @@ For a local checkout, replace `"smit4k/replay.nvim"` with `dir = "/path/to/repla
 
 `:ReplayStop` is an alias for `:ReplayEnd`. In the same Neovim session, `:ReplayRender session.mp4` exports the most recently completed recording.
 
+To encode the video while you record from Neovim's terminal UI, pass the video path when you start:
+
+```vim
+:ReplayStart session.nvimreplay session.mp4
+:ReplayEnd
+```
+
+`:ReplayEnd` saves both files. Live encoding uses the same render settings and accepts `.mp4` or `.mkv`. It uses more CPU during recording and leaves less work at stop. If screen capture or encoding fails, the replay still saves. Use `:ReplayRender` to export it afterward.
+
 Replay uses `nvim-notify` when available and falls back to `vim.notify`. The recording save notification shows the replay duration. The export save notification shows the output path, render time, and file size in bytes.
 
 With `nvim-notify`, `:ReplayRender` opens a persistent notification and updates it with a frame progress bar. The same popup shows the save details or an error when the export ends. Older sidecar builds show the rendering status until the export ends.

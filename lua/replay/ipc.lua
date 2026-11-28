@@ -180,7 +180,7 @@ function M.request(method, params, callback, on_progress)
   return request
 end
 
-function M.stop()
+function M.stop(timeout)
   local state = child
   if not state then
     return
@@ -196,7 +196,7 @@ function M.stop()
       close(state.input)
     end
   end
-  if not vim.wait(1000, function()
+  if not vim.wait(timeout or 1000, function()
     return state.exit and state.eof
   end, 10) then
     if not state.exit then
