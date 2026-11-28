@@ -34,11 +34,11 @@ For a local checkout, replace `"smit4k/replay.nvim"` with `dir = "/path/to/repla
 To encode the video while you record from Neovim's terminal UI, pass the video path when you start:
 
 ```vim
-:ReplayStart session.nvimreplay session.mp4
+:ReplayStart session.mp4
 :ReplayEnd
 ```
 
-`:ReplayEnd` saves both files. Live encoding uses the same render settings and accepts `.mp4` or `.mkv`. It uses more CPU during recording and leaves less work at stop. If screen capture or encoding fails, the replay still saves. Use `:ReplayRender` to export it afterward.
+`:ReplayEnd` saves the video and a sibling `session.nvimreplay` file. To choose both paths, use `:ReplayStart session.nvimreplay session.mp4`. Live encoding uses the same render settings and accepts `.mp4` or `.mkv`. It uses more CPU during recording and leaves less work at stop. If screen capture or encoding fails, the replay still saves. Use `:ReplayRender` to export it afterward.
 
 Replay uses `nvim-notify` when available and falls back to `vim.notify`. The recording save notification shows the replay duration. The export save notification shows the output path, render time, and file size in bytes.
 

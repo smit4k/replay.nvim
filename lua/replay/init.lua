@@ -103,11 +103,19 @@ function M.setup(opts)
   render = opts.render or render
 end
 
+local function is_video_path(path)
+  local extension = path and path:lower():match("%.([^.]+)$")
+  return extension == "mp4" or extension == "mkv"
+end
+
 function M.start(path, video, ...)
-  local extension = video and video:lower():match("%.([^.]+)$")
-  if select("#", ...) > 0 or (video and (not path or (extension ~= "mp4" and extension ~= "mkv"))) then
-    report("Usage: :ReplayStart [recording.nvimreplay [video.mp4 or video.mkv]]")
+  if select("#", ...) > 0 or (video and (not path or is_video_path(path) or not is_video_path(video))) then
+    report("Usage: :ReplayStart [recording.nvimreplay [video]] or :ReplayStart <video.mp4 or video.mkv>")
     return
+  end
+  if not video and is_video_path(path) then
+    video = path
+    path = vim.fn.fnamemodify(path, ":r") .. ".nvimreplay"
   end
   if recording then
     report("A replay recording is already active")
