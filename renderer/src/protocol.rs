@@ -39,6 +39,8 @@
 //! snapshot or an array of TimedEvents. The footer is a MessagePack array
 //! of [relative timestamp_ns, file offset] pairs in file order.
 
+// nvimreplay protocol V1
+
 use std::collections::BTreeMap;
 use std::io::{self, Cursor, Read};
 
