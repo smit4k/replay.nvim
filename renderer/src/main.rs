@@ -1,4 +1,5 @@
 mod export;
+mod live_video;
 mod player;
 mod protocol;
 mod recorder;

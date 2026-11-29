@@ -30,8 +30,16 @@ local function report(err, opts)
   end
 end
 
+local function stop_clock(current)
+  if current and current.clock then
+    current.clock:close()
+    current.clock = nil
+  end
+end
+
 local function connect()
   local ok, err = ipc.start(sidecar, function(reason)
+    stop_clock(recording)
     screen.stop()
     capture.stop(true)
     recording = nil
@@ -75,6 +83,15 @@ local function render_vimrc()
   return vim.env.MYVIMRC
 end
 
+local function render_options()
+  return {
+    keystrokes = keystrokes,
+    font = render.font,
+    height = render.height,
+    scale = render.scale,
+  }
+end
+
 function M.setup(opts)
   opts = opts or {}
   if opts.sidecar then
@@ -86,7 +103,20 @@ function M.setup(opts)
   render = opts.render or render
 end
 
-function M.start(path)
+local function is_video_path(path)
+  local extension = path and path:lower():match("%.([^.]+)$")
+  return extension == "mp4" or extension == "mkv"
+end
+
+function M.start(path, video, ...)
+  if select("#", ...) > 0 or (video and (not path or is_video_path(path) or not is_video_path(video))) then
+    report("Usage: :ReplayStart [recording.nvimreplay [video]] or :ReplayStart <video.mp4 or video.mkv>")
+    return
+  end
+  if not video and is_video_path(path) then
+    video = path
+    path = vim.fn.fnamemodify(path, ":r") .. ".nvimreplay"
+  end
   if recording then
     report("A replay recording is already active")
     return
@@ -99,13 +129,20 @@ function M.start(path)
     return
   end
   path = absolute(path or "recording.nvimreplay")
-  local current = { path = path }
+  local current = { path = path, video = video and absolute(video) }
   recording = current
   local started_at = vim.uv.hrtime()
   local metadata = { colorscheme = vim.g.colors_name, width = vim.o.columns, height = vim.o.lines }
-  local queued = request("record_start", { path, metadata }, function(err)
+  local args = { path, metadata }
+  if current.video then
+    local options = render_options()
+    options.output = current.video
+    args[3], args[4] = vim.NIL, options
+  end
+  local queued = request("record_start", args, function(err)
     if err then
       if recording == current then
+        stop_clock(current)
         screen.stop()
         capture.stop(true)
         recording = nil
@@ -123,7 +160,18 @@ function M.start(path)
       ipc.notify("record_event", { fields })
     end
     capture.start(current.emit, keystrokes)
-    screen.start(current.emit)
+    local on_screen_failure
+    if current.video then
+      current.clock = vim.uv.new_timer()
+      current.clock:start(250, 250, function()
+        ipc.notify("record_video_tick", { vim.uv.hrtime() - started_at })
+      end)
+      on_screen_failure = function(reason)
+        stop_clock(current)
+        ipc.notify("record_video_cancel", { reason })
+      end
+    end
+    screen.start(current.emit, on_screen_failure)
   end
 end
 
@@ -133,6 +181,7 @@ function M.stop()
   end
   local current = recording
   current.stopping = true
+  stop_clock(current)
   screen.stop()
   capture.stop()
   current.emit("recording_end", {})
@@ -145,6 +194,11 @@ function M.stop()
     else
       last_path = current.path
       notify(("Saved replay recording to %s (%.2f s)"):format(current.path, info.duration_ns / 1e9))
+      if info.video_error then
+        report("Live video failed: " .. info.video_error .. " Use :ReplayRender to export the saved replay.")
+      elseif current.video then
+        notify("Saved replay video to " .. current.video)
+      end
     end
   end)
 end
@@ -176,16 +230,11 @@ function M.render(input_or_output, output, ...)
         popup = nil
       end,
     })
-    local startup = {
-      executable = vim.v.progpath,
-      vimrc = render_vimrc(),
-      cwd = vim.fn.getcwd(),
-      keystrokes = keystrokes,
-      font = render.font,
-      height = render.height,
-      scale = render.scale,
-      progress = popup and true or nil,
-    }
+    local startup = render_options()
+    startup.executable = vim.v.progpath
+    startup.vimrc = render_vimrc()
+    startup.cwd = vim.fn.getcwd()
+    startup.progress = popup and true or nil
     local started_at = vim.uv.hrtime()
     request("replay_render", { input, output, startup }, function(err)
       rendering = false
@@ -212,8 +261,9 @@ end
 vim.api.nvim_create_autocmd("VimLeavePre", {
   group = vim.api.nvim_create_augroup("ReplayIPC", { clear = true }),
   callback = function()
+    local timeout = recording and recording.video and 5000 or nil
     M.stop()
-    ipc.stop()
+    ipc.stop(timeout)
   end,
 })
 

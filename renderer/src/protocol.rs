@@ -2,9 +2,13 @@
 //! [1, id, error, result], and notifications use [2, method, params].
 //!
 //! Methods and positional parameters:
-//! - start_recording(path, metadata?, snapshot?) -> nil
-//! - stop_recording() -> ReplayInfo
+//! - start_recording(path, metadata?, snapshot?, live_video_options?) -> nil
+//!   Live video options add an output path to the render options.
+//! - stop_recording() -> ReplayInfo with an optional video_error
 //! - push_event(event) -> nil; also accepted as a notification
+//! - record_video_tick(timestamp_ns) advances the live video clock
+//! - record_video_cancel(reason) stops live encoding while recording continues
+//!   Live video expects explicit capture timestamps and a recording_end event before stop.
 //! - open_replay(path) -> ReplayInfo
 //! - seek_to(timestamp_ns) -> SeekResult
 //! - replay_render(input_path, output_path, render_options?) -> nil

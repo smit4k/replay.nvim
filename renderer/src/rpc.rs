@@ -14,7 +14,7 @@ use crate::player::{EditorFrame, Player};
 use crate::protocol::{
     EditorMetadata, PushEvent, ReplayInfo, SeekResult, Snapshot, invalid_data, pack,
 };
-use crate::recorder::Recording;
+use crate::recorder::{Recording, StoppedRecording};
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
@@ -29,6 +29,7 @@ struct Session {
 enum Reply {
     Empty,
     Info(ReplayInfo),
+    Stopped(StoppedRecording),
     State(SeekResult),
     Frame(EditorFrame),
 }
@@ -112,16 +113,17 @@ impl Session {
                 if self.recording.is_some() {
                     return Err(io::Error::other("already recording"));
                 }
-                if !(1..=3).contains(&params.len()) {
+                if !(1..=4).contains(&params.len()) {
                     return Err(invalid_data(
-                        "expected path, optional metadata, and optional snapshot",
+                        "expected path, optional metadata, snapshot, and live video options",
                     ));
                 }
                 let mut params = params.into_iter();
                 let path = PathBuf::from(required::<String>(params.next())?);
                 let metadata: EditorMetadata = optional(params.next())?;
                 let snapshot: Snapshot = optional(params.next())?;
-                self.recording = Some(Recording::start(path, metadata, snapshot).await?);
+                let video = optional(params.next())?;
+                self.recording = Some(Recording::start(path, metadata, snapshot, video).await?);
                 Ok(Reply::Empty)
             }
             "stop_recording" | "record_stop" if params.is_empty() => {
@@ -129,7 +131,20 @@ impl Session {
                     .recording
                     .take()
                     .ok_or_else(|| io::Error::other("no recording is active"))?;
-                Ok(Reply::Info(recording.stop().await?))
+                Ok(Reply::Stopped(recording.stop().await?))
+            }
+            "record_video_tick" | "record_video_cancel" if params.len() == 1 => {
+                let recording = self
+                    .recording
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("no recording is active"))?;
+                let param = params.into_iter().next();
+                if method == "record_video_tick" {
+                    recording.video_tick(required(param)?).await?;
+                } else {
+                    recording.cancel_video(required(param)?).await?;
+                }
+                Ok(Reply::Empty)
             }
             "push_event" | "record_event" if params.len() == 1 => {
                 let recording = self

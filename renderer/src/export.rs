@@ -14,7 +14,7 @@ use crate::renderer::{
     rasterizer::Rasterizer,
 };
 
-const FPS: u32 = 60;
+pub(super) const FPS: u32 = 60;
 const COLUMNS: u32 = 160;
 const ROWS: u32 = 45;
 const CELL_WIDTH: u32 = 12;
@@ -23,14 +23,14 @@ const KEY_IDLE_NS: u64 = 1_000_000_000;
 const MAX_SEQUENCE_KEYS: usize = 8;
 
 #[derive(Default)]
-struct KeySequence {
+pub(super) struct KeySequence {
     keys: Vec<String>,
     label: String,
     last_press_ns: Option<u64>,
 }
 
 impl KeySequence {
-    fn push(&mut self, timestamp_ns: u64, key: String) {
+    pub(super) fn push(&mut self, timestamp_ns: u64, key: String) {
         if self.label_at(timestamp_ns).is_none() {
             self.keys.clear();
         }
@@ -42,7 +42,7 @@ impl KeySequence {
         self.last_press_ns = Some(timestamp_ns);
     }
 
-    fn label_at(&self, timestamp_ns: u64) -> Option<&str> {
+    pub(super) fn label_at(&self, timestamp_ns: u64) -> Option<&str> {
         self.last_press_ns
             .filter(|&last| timestamp_ns - last < KEY_IDLE_NS)
             .map(|_| self.label.as_str())
@@ -54,7 +54,7 @@ pub(crate) struct RenderOptions {
     #[serde(flatten)]
     startup: NvimStartup,
     #[serde(default)]
-    keystrokes: bool,
+    pub(super) keystrokes: bool,
     font: Option<String>,
     height: Option<u32>,
     scale: Option<u32>,
@@ -112,13 +112,7 @@ const SETUP_EDITOR: &str = r#"
   end
 "#;
 
-pub(crate) fn render(
-    player: &Player,
-    output: &Path,
-    options: &RenderOptions,
-    mut on_progress: impl FnMut(u8),
-) -> io::Result<()> {
-    let info = player.info();
+pub(super) fn rasterizer(options: &RenderOptions) -> io::Result<(Rasterizer, u32, u32)> {
     let height = match (options.height, options.scale.unwrap_or(1)) {
         (Some(height), _) => height,
         (None, scale @ (1 | 2)) => ROWS * CELL_HEIGHT * scale,
@@ -137,8 +131,18 @@ pub(crate) fn render(
     }
     let width = height * 16 / 9;
     let font = options.font.as_deref().map(Path::new);
-    let mut rasterizer =
-        Rasterizer::new(CELL_WIDTH, CELL_HEIGHT, 19.0, font, Some((width, height)))?;
+    let rasterizer = Rasterizer::new(CELL_WIDTH, CELL_HEIGHT, 19.0, font, Some((width, height)))?;
+    Ok((rasterizer, width, height))
+}
+
+pub(crate) fn render(
+    player: &Player,
+    output: &Path,
+    options: &RenderOptions,
+    mut on_progress: impl FnMut(u8),
+) -> io::Result<()> {
+    let info = player.info();
+    let (mut rasterizer, width, height) = rasterizer(options)?;
     let first_redraw = player
         .visual_events()
         .find_map(|update| match update {
@@ -257,8 +261,12 @@ fn frame_times(duration_ns: u64) -> (u128, impl Iterator<Item = u64>) {
     let duration = u128::from(duration_ns);
     let fps = u128::from(FPS);
     let count = (duration * fps).div_ceil(second) + 1;
-    let timestamps = (0..count).map(move |index| (index * second / fps).min(duration) as u64);
+    let timestamps = (0..count).map(move |index| frame_timestamp(index).min(duration) as u64);
     (count, timestamps)
+}
+
+pub(super) fn frame_timestamp(index: u128) -> u128 {
+    index * Duration::from_secs(1).as_nanos() / u128::from(FPS)
 }
 
 #[cfg(test)]

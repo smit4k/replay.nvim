@@ -280,7 +280,7 @@ mod tests {
             active_window: Some(9),
             ..Default::default()
         };
-        let recording = Recording::start(path.clone(), metadata.clone(), snapshot)
+        let recording = Recording::start(path.clone(), metadata.clone(), snapshot, None)
             .await
             .unwrap();
         let edit = |firstline, lastline, line: &str| Event::BufLines {
@@ -315,7 +315,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let info = recording.stop().await.unwrap();
+        let info = recording.stop().await.unwrap().replay;
         assert_eq!(info.keyframes, [0, keyframe]);
         assert_eq!(info.metadata, metadata);
 
@@ -355,10 +355,14 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("screen.nvimreplay");
-        let recording =
-            Recording::start(path.clone(), EditorMetadata::default(), Snapshot::default())
-                .await
-                .unwrap();
+        let recording = Recording::start(
+            path.clone(),
+            EditorMetadata::default(),
+            Snapshot::default(),
+            None,
+        )
+        .await
+        .unwrap();
         let first = rmpv::ext::to_value([("grid_resize", (1, 2, 1))]).unwrap();
         let deltas = [
             (1, first),
@@ -425,10 +429,14 @@ mod tests {
     async fn count_based_chunks_index_keyframes_even_at_one_timestamp() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("test.nvimreplay");
-        let recording =
-            Recording::start(path.clone(), EditorMetadata::default(), Snapshot::default())
-                .await
-                .unwrap();
+        let recording = Recording::start(
+            path.clone(),
+            EditorMetadata::default(),
+            Snapshot::default(),
+            None,
+        )
+        .await
+        .unwrap();
         for i in 0..(5 * 512 + 1) {
             recording
                 .push(
@@ -446,7 +454,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(recording.stop().await.unwrap().keyframes, [0, 1]);
+        assert_eq!(recording.stop().await.unwrap().replay.keyframes, [0, 1]);
         let player = Player::open(&path).unwrap();
         assert!(player.seek(0).unwrap().snapshot.cursors.is_empty());
         assert_eq!(
