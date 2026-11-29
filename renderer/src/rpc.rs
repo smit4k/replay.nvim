@@ -10,11 +10,11 @@ use tokio::sync::watch;
 use tokio::task;
 
 use crate::export;
-use crate::player::{EditorFrame, Player};
+use crate::player::Player;
 use crate::protocol::{
     EditorMetadata, PushEvent, ReplayInfo, SeekResult, Snapshot, invalid_data, pack,
 };
-use crate::recorder::{Recording, StoppedRecording};
+use crate::recorder::{EditorFrame, Recording, StoppedRecording};
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 

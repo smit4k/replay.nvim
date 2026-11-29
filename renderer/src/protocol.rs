@@ -38,6 +38,9 @@
 //! u32 decoded size, u8 snapshot flag. Frames contain either a MessagePack
 //! snapshot or an array of TimedEvents. The footer is a MessagePack array
 //! of [relative timestamp_ns, file offset] pairs in file order.
+//! Snapshot spacing depends on the delta work since the previous snapshot.
+//! Snapshots index editor state. Captured screens are reconstructed by
+//! applying UiRedraw deltas in order from the start of the visual stream.
 
 // nvimreplay protocol V1
 
@@ -135,6 +138,28 @@ pub(crate) struct PushEvent {
 pub(crate) struct TimedEvent {
     pub timestamp_ns: u64,
     pub event: Event,
+}
+
+pub(crate) fn delta_has_redraw(bytes: &[u8]) -> io::Result<bool> {
+    #[derive(Deserialize)]
+    struct EventTag {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+
+    #[derive(Deserialize)]
+    struct TimedEventTag {
+        event: EventTag,
+    }
+
+    // The tag's bytes are also legal editor text, so confirm a match in the event map.
+    let tag = "ui_redraw";
+    Ok(bytes
+        .windows(tag.len())
+        .any(|bytes| bytes == tag.as_bytes())
+        && unpack::<Vec<TimedEventTag>>(bytes)?
+            .iter()
+            .any(|timed| timed.event.kind == tag))
 }
 
 #[derive(Debug, Deserialize, Serialize)]

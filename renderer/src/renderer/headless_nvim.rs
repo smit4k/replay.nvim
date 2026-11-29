@@ -410,6 +410,10 @@ impl HeadlessNvim {
         Ok(&self.grid)
     }
 
+    pub fn grid(&self) -> &Grid {
+        &self.grid
+    }
+
     fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
         let bytes = rmp_serde::to_vec(message).map_err(io::Error::other)?;
         self.child

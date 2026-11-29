@@ -1,59 +1,17 @@
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
 use memmap2::Mmap;
 use rmpv::Value;
-use serde::Serialize;
 
 use crate::protocol::{
     CHUNK_HEADER_SIZE, ChunkHeader, EditorMetadata, Event, HEADER_SIZE, Header, ReplayInfo,
-    SeekEntry, SeekResult, Snapshot, TimedEvent, field, invalid_data, unpack,
+    SeekEntry, SeekResult, TimedEvent, delta_has_redraw, invalid_data, unpack,
 };
 use crate::recorder::Shadow;
 
-#[derive(PartialEq, Serialize)]
-pub(crate) struct EditorFrame {
-    pub lines: Vec<String>,
-    pub row: u64,
-    pub col: u64,
-    pub topline: Option<u64>,
-    #[serde(skip)]
-    pub filetype: Option<String>,
-    #[serde(skip)]
-    pub path: Option<String>,
-    #[serde(skip)]
-    pub buffer_id: Option<u64>,
-}
-
-impl From<Snapshot> for EditorFrame {
-    fn from(mut snapshot: Snapshot) -> Self {
-        let cursor = snapshot
-            .active_window
-            .and_then(|id| snapshot.cursors.get(&id));
-        let topline = snapshot.active_window.and_then(|id| {
-            let windows = field(snapshot.layout.as_ref()?, "windows")?.as_array()?;
-            let window = windows
-                .iter()
-                .find(|window| field(window, "win").and_then(Value::as_u64) == Some(id))?;
-            field(window, "topline")?.as_u64()
-        });
-        let buffer = snapshot
-            .active_buffer
-            .and_then(|id| snapshot.buffers.remove(&id));
-        let (lines, filetype, path) =
-            buffer.map_or_else(Default::default, |buf| (buf.lines, buf.filetype, buf.path));
-        Self {
-            lines,
-            row: cursor.map_or(1, |cursor| cursor.row),
-            col: cursor.map_or(0, |cursor| cursor.col),
-            topline,
-            filetype,
-            path,
-            buffer_id: snapshot.active_buffer,
-        }
-    }
-}
+const EXPORT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) struct Player {
     file: Mmap,
@@ -132,45 +90,88 @@ impl Player {
         }
     }
 
-    /// Redraws and keystrokes are streamed in order, independently of editor keyframes.
-    pub fn visual_events(&self) -> impl Iterator<Item = io::Result<TimedEvent>> + '_ {
+    pub fn initial_editor(&self) -> io::Result<Shadow> {
         let mut chunks = &self.file[self.index[0].1 as usize..self.footer_offset];
-        let mut events = Vec::<TimedEvent>::new().into_iter();
-        let mut previous_ns = 0;
-        std::iter::from_fn(move || {
-            loop {
-                for timed in events.by_ref() {
-                    if matches!(timed.event, Event::UiRedraw { .. } | Event::KeyPress { .. }) {
-                        if timed.timestamp_ns < previous_ns
-                            || timed.timestamp_ns > self.header.duration_ns
-                        {
-                            return Some(Err(invalid_data(
-                                "unordered or out-of-range visual events",
-                            )));
-                        }
-                        previous_ns = timed.timestamp_ns;
-                        return Some(Ok(timed));
+        let (header, frame) = take_chunk(&mut chunks)?;
+        Shadow::from_snapshot(unpack(&decompress(&header, frame)?)?)
+    }
+
+    /// Find the opening screen and stream deltas in file order for export.
+    pub fn export_events(
+        &self,
+    ) -> io::Result<(
+        Option<Value>,
+        impl Iterator<Item = io::Result<TimedEvent>> + '_,
+    )> {
+        let mut chunks = &self.file[self.index[0].1 as usize..self.footer_offset];
+        let mut deltas = std::iter::from_fn(move || {
+            while !chunks.is_empty() {
+                match take_chunk(&mut chunks) {
+                    Ok((header, _)) if header.is_keyframe => continue,
+                    Ok((header, frame)) => {
+                        return Some(decompress(&header, frame).map(|bytes| (header, bytes)));
                     }
-                }
-                if chunks.is_empty() {
-                    return None;
-                }
-                let next = take_chunk(&mut chunks).and_then(|(header, frame)| {
-                    if header.is_keyframe {
-                        Ok(Vec::new())
-                    } else {
-                        unpack(&decompress(&header, frame)?)
-                    }
-                });
-                match next {
-                    Ok(chunk) => events = chunk.into_iter(),
                     Err(error) => {
                         chunks = &[];
                         return Some(Err(error));
                     }
                 }
             }
-        })
+            None
+        });
+
+        // V1 has no screen flag. Cache the decoded prefix while looking for the first redraw.
+        let mut cache = tempfile::spooled_tempfile(EXPORT_CACHE_BYTES);
+        let mut cached_headers = Vec::new();
+        let mut first_redraw = None;
+        let mut redraw_batch = None;
+        for batch in deltas.by_ref() {
+            let (header, bytes) = batch?;
+            if delta_has_redraw(&bytes)? {
+                let events: Vec<TimedEvent> = unpack(&bytes)?;
+                first_redraw = events.iter().find_map(|timed| match &timed.event {
+                    Event::UiRedraw { events } => Some(events.clone()),
+                    _ => None,
+                });
+                redraw_batch = Some(Ok((header, events)));
+                break;
+            }
+            cache.write_all(&bytes)?;
+            cached_headers.push(header);
+        }
+        cache.rewind()?;
+        let cached = cached_headers
+            .into_iter()
+            .map(move |header| -> io::Result<_> {
+                let mut bytes = vec![0; header.uncompressed_size as usize];
+                cache.read_exact(&mut bytes)?;
+                Ok((header, unpack(&bytes)?))
+            });
+        let remaining = deltas.map(|batch| {
+            let (header, bytes) = batch?;
+            Ok((header, unpack(&bytes)?))
+        });
+        let mut previous_ns = 0;
+        let batches = cached
+            .chain(redraw_batch)
+            .chain(remaining)
+            .map(move |batch| {
+                let (header, events) = batch?;
+                check_delta_start(&header, &events)?;
+                for event in &events {
+                    check_event_time(event, previous_ns, self.header.duration_ns)?;
+                    previous_ns = event.timestamp_ns;
+                }
+                Ok(events)
+            });
+        let events = batches.flat_map(|batch| {
+            let (events, error) = match batch {
+                Ok(events) => (events, None),
+                Err(error) => (Vec::new(), Some(error)),
+            };
+            events.into_iter().map(Ok).chain(error.map(Err))
+        });
+        Ok((first_redraw, events))
     }
 
     pub fn seek(&self, timestamp_ns: u64) -> io::Result<SeekResult> {
@@ -197,16 +198,9 @@ impl Player {
                 break;
             }
             let events: Vec<TimedEvent> = unpack(&decompress(&header, frame)?)?;
-            if events.first().map(|event| event.timestamp_ns) != Some(header.timestamp_ns) {
-                return Err(invalid_data(
-                    "replay delta start does not match chunk timestamp",
-                ));
-            }
+            check_delta_start(&header, &events)?;
             for event in events {
-                if event.timestamp_ns < previous_ns || event.timestamp_ns > self.header.duration_ns
-                {
-                    return Err(invalid_data("unordered replay events"));
-                }
+                check_event_time(&event, previous_ns, self.header.duration_ns)?;
                 if event.timestamp_ns > timestamp_ns {
                     break 'chunks;
                 }
@@ -219,6 +213,22 @@ impl Player {
             snapshot: shadow.snapshot(),
         })
     }
+}
+
+fn check_delta_start(header: &ChunkHeader, events: &[TimedEvent]) -> io::Result<()> {
+    if events.first().map(|event| event.timestamp_ns) != Some(header.timestamp_ns) {
+        return Err(invalid_data(
+            "replay delta start does not match chunk timestamp",
+        ));
+    }
+    Ok(())
+}
+
+fn check_event_time(event: &TimedEvent, previous_ns: u64, duration_ns: u64) -> io::Result<()> {
+    if event.timestamp_ns < previous_ns || event.timestamp_ns > duration_ns {
+        return Err(invalid_data("unordered replay events"));
+    }
+    Ok(())
 }
 
 fn file_offset(offset: u64, limit: usize) -> io::Result<usize> {
@@ -290,6 +300,20 @@ mod tests {
             new_lines: vec![line.into()],
         };
         let keyframe = 10_000_000_000;
+        for _ in 0..(5 * 512 - 2) {
+            recording
+                .push(
+                    PushEvent {
+                        timestamp_ns: Some(0),
+                        event: Event::KeyPress {
+                            key: "ui_redraw".into(),
+                        },
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+        }
         for (timestamp_ns, event) in [
             (1, edit(1, 2, "β\0")),
             (keyframe, edit(0, 1, "new")),
@@ -337,6 +361,21 @@ mod tests {
         assert_eq!(end.timestamp_ns, keyframe + 5);
         assert_eq!(end.snapshot.cursors[&9], CursorPosition { row: 3, col: 2 });
 
+        let (first_redraw, events) = player.export_events().unwrap();
+        assert!(first_redraw.is_none());
+        let mut events = events.map(Result::unwrap).peekable();
+        let mut shadow = player.initial_editor().unwrap();
+        for timestamp in [0, 1, keyframe - 1, keyframe, keyframe + 5] {
+            while events
+                .peek()
+                .is_some_and(|event| event.timestamp_ns <= timestamp)
+            {
+                shadow.apply(events.next().unwrap().event).unwrap();
+            }
+            assert_eq!(shadow.snapshot(), player.seek(timestamp).unwrap().snapshot);
+        }
+        assert!(events.next().is_none());
+
         // Changing the source cannot invalidate a player that already opened it.
         let length = fs::metadata(&path).unwrap().len();
         File::options()
@@ -350,7 +389,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streams_visual_deltas_across_semantic_keyframes() {
+    async fn streams_visual_deltas_without_time_based_keyframes() {
         use crate::renderer::headless_nvim::Grid;
 
         let dir = tempfile::tempdir().unwrap();
@@ -363,6 +402,18 @@ mod tests {
         )
         .await
         .unwrap();
+        recording
+            .push(
+                PushEvent {
+                    timestamp_ns: Some(0),
+                    event: Event::KeyPress {
+                        key: "before".into(),
+                    },
+                },
+                true,
+            )
+            .await
+            .unwrap();
         let first = rmpv::ext::to_value([("grid_resize", (1, 2, 1))]).unwrap();
         let deltas = [
             (1, first),
@@ -406,13 +457,18 @@ mod tests {
         recording.stop().await.unwrap();
 
         let player = Player::open(&path).unwrap();
-        assert_eq!(player.info().keyframes, [0, 10_000_000_000]);
+        assert_eq!(player.info().keyframes, [0]);
         let mut grid = Grid::default();
-        let mut updates = player.visual_events();
-        for _ in 0..3 {
+        let (first_redraw, mut updates) = player.export_events().unwrap();
+        let keypress = updates.next().unwrap().unwrap();
+        assert!(matches!(keypress.event, Event::KeyPress { key } if key == "before"));
+        for i in 0..3 {
             let Event::UiRedraw { events } = updates.next().unwrap().unwrap().event else {
                 panic!("expected redraw");
             };
+            if i == 0 {
+                assert_eq!(first_redraw.as_ref(), Some(&events));
+            }
             grid.apply_redraw(&events).unwrap();
             assert!(grid.complete());
         }
@@ -426,7 +482,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn count_based_chunks_index_keyframes_even_at_one_timestamp() {
+    async fn event_count_triggers_keyframes_even_at_one_timestamp() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("test.nvimreplay");
         let recording = Recording::start(
@@ -461,5 +517,42 @@ mod tests {
             player.seek(1).unwrap().snapshot.cursors[&1].row,
             5 * 512 + 1
         );
+    }
+
+    #[tokio::test]
+    async fn large_deltas_trigger_a_keyframe_and_survive_the_export_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.nvimreplay");
+        let recording = Recording::start(
+            path.clone(),
+            EditorMetadata::default(),
+            Snapshot::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let key = "x".repeat(4 * 1024 * 1024);
+        for timestamp in [1, 2] {
+            recording
+                .push(
+                    PushEvent {
+                        timestamp_ns: Some(timestamp),
+                        event: Event::KeyPress { key: key.clone() },
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(recording.stop().await.unwrap().replay.keyframes, [0, 2]);
+        let player = Player::open(&path).unwrap();
+        let (first_redraw, mut updates) = player.export_events().unwrap();
+        assert!(first_redraw.is_none());
+        for timestamp in [1, 2] {
+            let update = updates.next().unwrap().unwrap();
+            assert_eq!(update.timestamp_ns, timestamp);
+            assert!(matches!(update.event, Event::KeyPress { key: value } if value == key));
+        }
+        assert!(updates.next().is_none());
     }
 }

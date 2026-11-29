@@ -6,8 +6,9 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::player::{EditorFrame, Player};
-use crate::protocol::{Event, TimedEvent};
+use crate::player::Player;
+use crate::protocol::Event;
+use crate::recorder::EditorFrame;
 use crate::renderer::{
     encoder::VideoEncoder,
     headless_nvim::{Grid, HeadlessNvim, NvimStartup},
@@ -143,20 +144,10 @@ pub(crate) fn render(
 ) -> io::Result<()> {
     let info = player.info();
     let (mut rasterizer, width, height) = rasterizer(options)?;
-    let first_redraw = player
-        .visual_events()
-        .find_map(|update| match update {
-            Ok(TimedEvent {
-                event: Event::UiRedraw { events },
-                ..
-            }) => Some(Ok(events)),
-            Ok(_) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .transpose()?;
+    let (first_redraw, mut updates) = player.export_events()?;
     let mut grid = Grid::default();
     let mut skip_first_redraw = first_redraw.is_some();
-    let mut nvim = if let Some(events) = first_redraw {
+    let mut editor = if let Some(events) = first_redraw {
         // Use the first captured screen for the frames before the UI attached.
         grid.apply_redraw(&events)?;
         None
@@ -167,11 +158,10 @@ pub(crate) fn render(
             "nvim_exec_lua",
             &(SETUP_EDITOR, (scheme, options.startup.vimrc.is_some())),
         )?;
-        Some(nvim)
+        Some((nvim, player.initial_editor()?))
     };
 
     let mut encoder = VideoEncoder::spawn(output, width, height, FPS)?;
-    let mut updates = player.visual_events();
     let mut next = updates.next().transpose()?;
     let mut previous = None;
     let mut keys = KeySequence::default();
@@ -181,6 +171,7 @@ pub(crate) fn render(
     let mut last_report = Instant::now();
     for (frame_number, timestamp) in (1..=total_frames).zip(timestamps) {
         let mut grid_changed = false;
+        let mut editor_changed = previous.is_none();
         while let Some(update) = next.take_if(|update| update.timestamp_ns <= timestamp) {
             match update.event {
                 Event::UiRedraw { events } => {
@@ -192,14 +183,27 @@ pub(crate) fn render(
                 Event::KeyPress { key } if options.keystrokes && !key.is_empty() => {
                     keys.push(update.timestamp_ns, key);
                 }
-                _ => {}
+                Event::KeyPress { .. } | Event::ModeChanged { .. } | Event::RecordingEnd => {}
+                event => {
+                    if let Some((_, shadow)) = &mut editor {
+                        shadow.apply(event)?;
+                        editor_changed = true;
+                    }
+                }
             }
             next = updates.next().transpose()?;
         }
-        let grid = if let Some(nvim) = &mut nvim {
-            grid_changed = true;
-            restore_editor(nvim, player, timestamp, &mut previous)?;
-            nvim.redraw()?
+        let grid = if let Some((nvim, shadow)) = &mut editor {
+            if editor_changed {
+                grid_changed = restore_editor(nvim, shadow.editor_frame(), &mut previous)?;
+            }
+            // Configured Neovim can produce redraws from plugins between editor events.
+            if grid_changed || options.startup.vimrc.is_some() {
+                grid_changed = true;
+                nvim.redraw()?
+            } else {
+                nvim.grid()
+            }
         } else if grid.complete() {
             &grid
         } else {
@@ -225,35 +229,33 @@ pub(crate) fn render(
 
 fn restore_editor(
     nvim: &mut HeadlessNvim,
-    player: &Player,
-    timestamp: u64,
+    frame: EditorFrame,
     previous: &mut Option<EditorFrame>,
-) -> io::Result<()> {
-    // shortcut: seeking each frame repeats decoding within a keyframe, stream deltas if long exports are too slow
-    let frame = EditorFrame::from(player.seek(timestamp)?.snapshot);
-    if previous.as_ref() != Some(&frame) {
-        let lines = previous
-            .as_ref()
-            .is_none_or(|prev| prev.buffer_id != frame.buffer_id || prev.lines != frame.lines)
-            .then_some(&frame.lines);
-        nvim.request(
-            "nvim_exec_lua",
-            &(
-                "replay_apply_frame(...)",
-                (
-                    frame.buffer_id,
-                    frame.path.as_deref().unwrap_or_default(),
-                    frame.filetype.as_deref().unwrap_or_default(),
-                    lines,
-                    frame.row,
-                    frame.col,
-                    frame.topline,
-                ),
-            ),
-        )?;
-        *previous = Some(frame);
+) -> io::Result<bool> {
+    if previous.as_ref() == Some(&frame) {
+        return Ok(false);
     }
-    Ok(())
+    let lines = previous
+        .as_ref()
+        .is_none_or(|prev| prev.buffer_id != frame.buffer_id || prev.lines != frame.lines)
+        .then_some(&frame.lines);
+    nvim.request(
+        "nvim_exec_lua",
+        &(
+            "replay_apply_frame(...)",
+            (
+                frame.buffer_id,
+                frame.path.as_deref().unwrap_or_default(),
+                frame.filetype.as_deref().unwrap_or_default(),
+                lines,
+                frame.row,
+                frame.col,
+                frame.topline,
+            ),
+        ),
+    )?;
+    *previous = Some(frame);
+    Ok(true)
 }
 
 fn frame_times(duration_ns: u64) -> (u128, impl Iterator<Item = u64>) {

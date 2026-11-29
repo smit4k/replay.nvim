@@ -13,14 +13,16 @@ use tokio::task::{self, JoinHandle};
 use crate::live_video::{LiveOptions, LiveVideo, Update};
 use crate::protocol::{
     Buffer, ChunkHeader, CursorPosition, EditorMetadata, Event, HEADER_SIZE, Header,
-    MAX_CHUNK_BYTES, PushEvent, ReplayInfo, SeekEntry, Snapshot, TimedEvent, invalid_data, pack,
+    MAX_CHUNK_BYTES, PushEvent, ReplayInfo, SeekEntry, Snapshot, TimedEvent, field, invalid_data,
+    pack,
 };
 
 const QUEUE_CAPACITY: usize = 64;
 const CHUNK_EVENTS: u32 = 512;
 const CHUNK_NS: u64 = 2_000_000_000;
-const KEYFRAME_CHUNKS: usize = 5;
-const KEYFRAME_NS: u64 = CHUNK_NS * KEYFRAME_CHUNKS as u64;
+const KEYFRAME_CHUNKS: usize = 32;
+const KEYFRAME_EVENTS: u32 = 5 * CHUNK_EVENTS;
+const KEYFRAME_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) struct Recording {
     events: mpsc::Sender<Input>,
@@ -248,6 +250,8 @@ struct Writer<W> {
     shadow: Shadow,
     index: Vec<SeekEntry>,
     deltas_since_keyframe: usize,
+    events_since_keyframe: u32,
+    bytes_since_keyframe: usize,
     first_event_ns: u64,
     event_count: u32,
     events: Vec<u8>,
@@ -280,6 +284,8 @@ impl<W: Write + Seek> Writer<W> {
             shadow,
             index: Vec::new(),
             deltas_since_keyframe: 0,
+            events_since_keyframe: 0,
+            bytes_since_keyframe: 0,
             first_event_ns: 0,
             event_count: 0,
             events: vec![0; 5],
@@ -335,12 +341,15 @@ impl<W: Write + Seek> Writer<W> {
         }
         self.events.extend_from_slice(bytes);
         self.event_count += 1;
+        self.events_since_keyframe += 1;
+        self.bytes_since_keyframe += bytes.len();
         self.header.duration_ns = timestamp_ns;
         if self.event_count == CHUNK_EVENTS {
             self.flush_deltas()?;
         }
-        if self.deltas_since_keyframe >= KEYFRAME_CHUNKS
-            || timestamp_ns - self.index.last().map_or(0, |entry| entry.0) >= KEYFRAME_NS
+        if self.deltas_since_keyframe + usize::from(self.event_count != 0) >= KEYFRAME_CHUNKS
+            || self.events_since_keyframe >= KEYFRAME_EVENTS
+            || self.bytes_since_keyframe >= KEYFRAME_BYTES
         {
             self.flush_deltas()?;
             self.keyframe()?;
@@ -368,6 +377,8 @@ impl<W: Write + Seek> Writer<W> {
         self.index.push(SeekEntry(timestamp_ns, self.offset));
         self.offset += write_chunk(&mut self.output, timestamp_ns, true, &bytes)?;
         self.deltas_since_keyframe = 0;
+        self.events_since_keyframe = 0;
+        self.bytes_since_keyframe = 0;
         Ok(())
     }
 
@@ -425,6 +436,75 @@ struct ShadowBuffer {
     text: Rope,
 }
 
+impl ShadowBuffer {
+    fn snapshot(&self) -> Buffer {
+        Buffer {
+            path: self.path.clone(),
+            filetype: self.filetype.clone(),
+            lines: rope_lines(&self.text),
+        }
+    }
+}
+
+#[derive(PartialEq, Serialize)]
+pub(crate) struct EditorFrame {
+    pub lines: Vec<String>,
+    pub row: u64,
+    pub col: u64,
+    pub topline: Option<u64>,
+    #[serde(skip)]
+    pub filetype: Option<String>,
+    #[serde(skip)]
+    pub path: Option<String>,
+    #[serde(skip)]
+    pub buffer_id: Option<u64>,
+}
+
+impl EditorFrame {
+    fn new(
+        buffer_id: Option<u64>,
+        window_id: Option<u64>,
+        buffer: Option<Buffer>,
+        cursors: &BTreeMap<u64, CursorPosition>,
+        layout: Option<&Value>,
+    ) -> Self {
+        let cursor = window_id.and_then(|id| cursors.get(&id));
+        let topline = window_id.and_then(|id| {
+            let windows = field(layout?, "windows")?.as_array()?;
+            let window = windows
+                .iter()
+                .find(|window| field(window, "win").and_then(Value::as_u64) == Some(id))?;
+            field(window, "topline")?.as_u64()
+        });
+        let (lines, filetype, path) =
+            buffer.map_or_else(Default::default, |buf| (buf.lines, buf.filetype, buf.path));
+        Self {
+            lines,
+            row: cursor.map_or(1, |cursor| cursor.row),
+            col: cursor.map_or(0, |cursor| cursor.col),
+            topline,
+            filetype,
+            path,
+            buffer_id,
+        }
+    }
+}
+
+impl From<Snapshot> for EditorFrame {
+    fn from(mut snapshot: Snapshot) -> Self {
+        let buffer = snapshot
+            .active_buffer
+            .and_then(|id| snapshot.buffers.remove(&id));
+        Self::new(
+            snapshot.active_buffer,
+            snapshot.active_window,
+            buffer,
+            &snapshot.cursors,
+            snapshot.layout.as_ref(),
+        )
+    }
+}
+
 impl Shadow {
     pub fn from_snapshot(snapshot: Snapshot) -> io::Result<Self> {
         let mut buffers = BTreeMap::new();
@@ -459,16 +539,7 @@ impl Shadow {
             buffers: self
                 .buffers
                 .iter()
-                .map(|(&id, buffer)| {
-                    (
-                        id,
-                        Buffer {
-                            path: buffer.path.clone(),
-                            filetype: buffer.filetype.clone(),
-                            lines: rope_lines(&buffer.text),
-                        },
-                    )
-                })
+                .map(|(&id, buffer)| (id, buffer.snapshot()))
                 .collect(),
             cursors: self.cursors.clone(),
             active_buffer: self.active_buffer,
@@ -476,6 +547,17 @@ impl Shadow {
             mode: self.mode.clone(),
             layout: self.layout.clone(),
         }
+    }
+
+    pub fn editor_frame(&self) -> EditorFrame {
+        let buffer = self.active_buffer.and_then(|id| self.buffers.get(&id));
+        EditorFrame::new(
+            self.active_buffer,
+            self.active_window,
+            buffer.map(ShadowBuffer::snapshot),
+            &self.cursors,
+            self.layout.as_ref(),
+        )
     }
 
     pub fn apply(&mut self, event: Event) -> io::Result<()> {
@@ -600,6 +682,24 @@ fn rope_lines(text: &Rope) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_events_checkpoint_after_enough_delta_chunks() -> io::Result<()> {
+        let mut writer = Writer::new(
+            io::Cursor::new(Vec::new()),
+            EditorMetadata::default(),
+            Snapshot::default(),
+        )?;
+        for n in 1..=KEYFRAME_CHUNKS as u64 {
+            let prepared = writer.prepare(n * CHUNK_NS, true, Event::RecordingEnd)?;
+            writer.append(prepared.timestamp_ns, &prepared.bytes)?;
+        }
+        assert_eq!(
+            writer.finish()?.keyframes,
+            [0, KEYFRAME_CHUNKS as u64 * CHUNK_NS]
+        );
+        Ok(())
+    }
 
     fn video_options(path: &Path) -> LiveOptions {
         rmpv::ext::from_value(Value::Map(vec![
