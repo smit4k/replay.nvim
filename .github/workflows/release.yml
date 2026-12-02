@@ -23,19 +23,19 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            artifact: replay-sidecar-linux-x86_64
+            artifact: replay-renderer-linux-x86_64
 
           - os: macos-latest
             target: aarch64-apple-darwin
-            artifact: replay-sidecar-macos-aarch64
+            artifact: replay-renderer-macos-aarch64
 
           - os: macos-15-intel
             target: x86_64-apple-darwin
-            artifact: replay-sidecar-macos-x86_64
+            artifact: replay-renderer-macos-x86_64
 
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: replay-sidecar-windows-x86_64.exe
+            artifact: replay-renderer-windows-x86_64.exe
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -78,7 +78,7 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: replay-sidecar-*
+          pattern: replay-renderer-*
           path: assets
           merge-multiple: true
 
@@ -86,9 +86,9 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: |
-            assets/replay-sidecar-linux-x86_64
-            assets/replay-sidecar-macos-aarch64
-            assets/replay-sidecar-macos-x86_64
-            assets/replay-sidecar-windows-x86_64.exe
+            assets/replay-renderer-linux-x86_64
+            assets/replay-renderer-macos-aarch64
+            assets/replay-renderer-macos-x86_64
+            assets/replay-renderer-windows-x86_64.exe
           fail_on_unmatched_files: true
           generate_release_notes: true

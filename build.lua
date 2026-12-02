@@ -23,7 +23,7 @@ then
     local dest = release_dir .. "/" .. binary
     local url = "https://github.com/smit4k/replay.nvim/releases/download/"
       .. vim.uri_encode(tag, "rfc3986")
-      .. "/replay-sidecar-"
+      .. "/replay-renderer-"
       .. artifact
 
     vim.fn.mkdir(release_dir, "p")
