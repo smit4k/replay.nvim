@@ -1,14 +1,94 @@
-name: "release"
+name: Release
 on:
   push:
     tags:
       - 'v*'
+
+permissions:
+  contents: read
+
 jobs:
   luarocks-upload:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: LuaRocks Upload
         uses: nvim-neorocks/luarocks-tag-release@v7
         env:
           LUAROCKS_API_KEY: ${{ secrets.LUAROCKS_API_KEY }}
+
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            artifact: replay-sidecar-linux-x86_64
+
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: replay-sidecar-macos-aarch64
+
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: replay-sidecar-macos-x86_64
+
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: replay-sidecar-windows-x86_64.exe
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build sidecar
+        working-directory: renderer
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Rename binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY: replay-sidecar${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+          ARTIFACT: ${{ matrix.artifact }}
+        run: cp "renderer/target/$TARGET/release/$BINARY" "$ARTIFACT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: replay-sidecar-*
+          path: assets
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            assets/replay-sidecar-linux-x86_64
+            assets/replay-sidecar-macos-aarch64
+            assets/replay-sidecar-macos-x86_64
+            assets/replay-sidecar-windows-x86_64.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true

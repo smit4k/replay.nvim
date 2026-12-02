@@ -7,19 +7,21 @@
 
 ## Install with lazy.nvim
 
-Use Neovim 0.10 or later and a Rust toolchain to build the sidecar. For video export, install FFmpeg with `libx264` for MP4 or `ffv1` for MKV, and make sure `nvim` and `ffmpeg` are on your `PATH`.
+Use Neovim 0.10 or later. lazy.nvim runs `build.lua` to download the matching [GitHub release](https://github.com/smit4k/replay.nvim/releases) sidecar with `curl` on Linux x86-64, macOS (Apple Silicon and Intel), and Windows x86-64. Untagged checkouts, unsupported platforms, and failed downloads build from source with Cargo.
+
+For video export, install FFmpeg with `libx264` for MP4 or `ffv1` for MKV, and make sure `nvim` and `ffmpeg` are on your `PATH`.
 
 ```lua
 return {
   "smit4k/replay.nvim",
+  version = "*",
   main = "replay",
   cmd = { "ReplayStart", "ReplayEnd", "ReplayStop", "ReplayRender" },
-  build = "cargo build --release --locked --manifest-path renderer/Cargo.toml --target-dir renderer/target",
   opts = {},
 }
 ```
 
-For a local checkout, replace `"smit4k/replay.nvim"` with `dir = "/path/to/replay.nvim"`, set `name = "replay.nvim"`, and run `:Lazy build replay.nvim`.
+For a local development checkout, replace `"smit4k/replay.nvim"` with `dir = "/path/to/replay.nvim"`, replace `version = "*"` with `name = "replay.nvim"`, and run `:Lazy build replay.nvim`. To force a source build, set `build = "cargo build --release --locked --manifest-path renderer/Cargo.toml --target-dir renderer/target"`.
 
 ## Record and export
 

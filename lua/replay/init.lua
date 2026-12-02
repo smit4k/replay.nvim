@@ -3,7 +3,7 @@ local capture = require("replay.capture")
 local screen = require("replay.screen")
 local M = {}
 local executable = "replay-sidecar" .. (vim.fn.has("win32") == 1 and ".exe" or "")
-local sidecar = vim.api.nvim_get_runtime_file("renderer/target/release/" .. executable, false)[1] or executable
+local sidecar
 local recording
 local rendering
 local last_path
@@ -38,7 +38,10 @@ local function stop_clock(current)
 end
 
 local function connect()
-  local ok, err = ipc.start(sidecar, function(reason)
+  local command = sidecar
+    or vim.api.nvim_get_runtime_file("renderer/target/release/" .. executable, false)[1]
+    or executable
+  local ok, err = ipc.start(command, function(reason)
     stop_clock(recording)
     screen.stop()
     capture.stop(true)
