@@ -46,7 +46,35 @@ describe("replay keystrokes", function()
       "←",
       "␣",
       ":",
-      "Enter",
+      "⏎",
+    }, keys)
+  end)
+
+  it("uses keycap symbols for special keys, chords, and mappings", function()
+    local keys = {}
+    vim.keymap.set("n", "z<CR>", "<Cmd>let g:replay_test_key = 1<CR>")
+    capture.start(function(kind, event)
+      if kind == "key_press" then
+        keys[#keys + 1] = event.key
+      end
+    end, true)
+
+    vim.api.nvim_feedkeys(vim.keycode("z<CR><kEnter><BS><Tab><S-Tab><C-S-Tab><M-C-S-D-BS><Escape><D-Esc>"), "xt", false)
+    capture.stop()
+    vim.keymap.del("n", "z<CR>")
+    vim.g.replay_test_key = nil
+
+    local mac = vim.fn.has("mac") == 1
+    assert.same({
+      "z⏎",
+      "⏎",
+      "⌫",
+      "⇥",
+      "⇤",
+      mac and "⌃⇧⇥" or "Ctrl+Shift+⇥",
+      mac and "⌃⌥⇧⌘⌫" or "Ctrl+Alt+Shift+Super+⌫",
+      "⎋",
+      mac and "⌘⎋" or "Super+⎋",
     }, keys)
   end)
 end)

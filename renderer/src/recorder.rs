@@ -732,7 +732,7 @@ mod tests {
         let redraw = |events: Value| Event::UiRedraw { events };
         let to_value = |value| rmpv::ext::to_value(value).unwrap();
         let key = |key: &str| Event::KeyPress { key: key.into() };
-        recording.push(event(0, key("d")), true).await?;
+        recording.push(event(0, key("Backspace")), true).await?;
         recording
             .push(
                 event(
@@ -759,7 +759,7 @@ mod tests {
                 true,
             )
             .await?;
-        recording.push(event(250_000_000, key("w")), true).await?;
+        recording.push(event(250_000_000, key("⌃⏎")), true).await?;
         for timestamp in [500_000_000, 750_000_000, 1_000_000_000, 1_250_000_000] {
             recording.video_tick(timestamp).await?;
         }

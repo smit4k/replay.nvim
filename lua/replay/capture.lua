@@ -6,13 +6,16 @@ local session
 local key_namespace = api.nvim_create_namespace("ReplayKeys")
 local modifiers = { C = "Ctrl+", S = "Shift+", M = "Alt+", D = "Super+", T = "Meta+" }
 if vim.fn.has("mac") == 1 then
-  modifiers.C, modifiers.M, modifiers.D = "⌃", "⌥", "⌘"
+  modifiers.C, modifiers.M, modifiers.S, modifiers.D = "⌃", "⌥", "⇧", "⌘"
 end
 local key_names = {
-  CR = "Enter",
-  BS = "Backspace",
+  CR = "⏎",
+  kEnter = "⏎",
+  BS = "⌫",
   Del = "Delete",
+  Esc = "⎋",
   Space = "␣",
+  Tab = "⇥",
   lt = "<",
   Up = "↑",
   Down = "↓",
@@ -21,9 +24,13 @@ local key_names = {
 }
 
 local function key_label(name)
-  local prefix = ""
-  while name:sub(2, 2) == "-" and modifiers[name:sub(1, 1)] do
-    prefix = prefix .. modifiers[name:sub(1, 1)]
+  local held = {}
+  while name:sub(2, 2) == "-" do
+    local modifier = name:sub(1, 1)
+    if not modifiers[modifier] then
+      break
+    end
+    held[modifier] = true
     name = name:sub(3)
   end
   if
@@ -34,6 +41,15 @@ local function key_label(name)
     or name:match("^ScrollWheel")
   then
     return ""
+  end
+  local prefix = ""
+  for modifier in ("CMSDT"):gmatch(".") do
+    if held[modifier] then
+      prefix = prefix .. modifiers[modifier]
+    end
+  end
+  if name == "Tab" and prefix == modifiers.S then
+    return "⇤"
   end
   return prefix .. (key_names[name] or name)
 end

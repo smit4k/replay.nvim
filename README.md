@@ -54,7 +54,9 @@ The renderer prefers an installed monospace Nerd Font. Set `opts = { render = { 
 
 New recordings from Neovim's terminal UI capture the visible screen, including Blink completion menus and inline suggestions when they appear. Live screen capture needs Neovim's local RPC socket. Earlier recordings can still be exported using their saved editor state.
 
-Keystrokes are disabled by default. Set `opts = { keystrokes = true }` to capture keystrokes in new recordings and show recorded keys in the bottom-right corner of exported videos. Rapid presses share one line, such as `d i w`. Space uses `␣`, arrow keys use `← ↑ ↓ →`, and macOS modifiers use `⌘`, `⌥`, and `⌃`. The box shows up to eight recent presses and clears after one second of inactivity. Keystroke capture pauses in embedded terminals and masked prompts.
+Keystrokes are disabled by default. Set `opts = { keystrokes = true }` to capture keystrokes in new recordings and show recorded keys in the bottom-right corner of exported videos. Rapid presses share one line, such as `d i w`. The box shows up to eight recent presses and clears after one second of inactivity. Keystroke capture pauses in embedded terminals and masked prompts.
+
+Backspace and Enter use Nerd Font icons where available, with `⌫` and `⏎` as fallbacks. Space uses `␣`, Escape uses `⎋`, and Tab and Shift+Tab use `⇥` and `⇤`. Arrow keys use `← ↑ ↓ →`, and macOS modifiers use `⌃`, `⌥`, `⇧`, and `⌘`.
 
 ## Development
 

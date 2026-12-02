@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cosmic_text::{
-    Attrs, Buffer, Family, FontSystem, Metrics, PhysicalGlyph, Shaping, Style, SwashCache,
-    SwashContent, SwashImage, Weight, Wrap, fontdb,
+    Attrs, AttrsOwned, Buffer, Family, FontSystem, Metrics, PhysicalGlyph, Shaping, Style,
+    SwashCache, SwashContent, SwashImage, Weight, Wrap, fontdb,
 };
 use tiny_skia::{Color, FillRule, IntRect, Paint, PathBuilder, Pixmap, Rect, Transform};
 
 use super::headless_nvim::{Cell, CursorShape, Grid, Highlight};
+
+const KEY_ICONS: [(char, &str); 2] = [('⌫', "\u{f0b5c}"), ('⏎', "\u{ebea}")];
 
 #[derive(Clone, Copy, Debug)]
 pub struct RgbaFrame<'a> {
@@ -28,6 +30,7 @@ pub struct Rasterizer {
     icon_family: Option<String>,
     buffer: Buffer,
     keystroke: Buffer,
+    key_icons: HashMap<char, (&'static str, AttrsOwned)>,
     swash: SwashCache,
     glyphs: HashMap<(Arc<str>, bool, bool, u32), Vec<PhysicalGlyph>>,
     baseline: f32,
@@ -117,12 +120,15 @@ impl Rasterizer {
         buffer.borrow_with(&mut fonts).set_wrap(Wrap::None);
         let baseline = font_baseline(&mut buffer, &mut fonts, &family, canvas.map(|_| cell_width));
 
+        let mut keystroke = Buffer::new_empty(Metrics::new(30.0, 38.0));
+        let key_icons = load_key_icons(&mut keystroke, &mut fonts, &family, icon_family.as_deref());
         Ok(Self {
             fonts,
             family,
             icon_family,
             buffer,
-            keystroke: Buffer::new_empty(Metrics::new(30.0, 38.0)),
+            keystroke,
+            key_icons,
             swash: SwashCache::new(),
             glyphs: HashMap::new(),
             baseline,
@@ -249,6 +255,29 @@ impl Rasterizer {
         }
     }
 
+    fn shape_keystroke(&mut self, key: &str) {
+        let attrs = Attrs::new()
+            .family(Family::Name(&self.family))
+            .weight(Weight::BOLD);
+        let mut spans = Vec::new();
+        let mut start = 0;
+        for (index, ch) in key.char_indices() {
+            if let Some((icon, icon_attrs)) = self.key_icons.get(&ch) {
+                spans.push((&key[start..index], attrs.clone()));
+                spans.push((*icon, icon_attrs.as_attrs()));
+                start = index + ch.len_utf8();
+            }
+        }
+        if spans.is_empty() {
+            shape_in_family(&mut self.keystroke, &mut self.fonts, key, &attrs);
+        } else {
+            spans.push((&key[start..], attrs.clone()));
+            self.keystroke
+                .set_rich_text(spans, &attrs, Shaping::Advanced, None);
+            self.keystroke.shape_until_scroll(&mut self.fonts, false);
+        }
+    }
+
     fn draw_keystroke(&mut self, key: &str) {
         let width = self.pixmap.width() as f32;
         let height = self.pixmap.height() as f32;
@@ -261,14 +290,7 @@ impl Rasterizer {
 
         self.keystroke
             .set_metrics(Metrics::new(30.0 * scale, text_height));
-        shape_in_family(
-            &mut self.keystroke,
-            &mut self.fonts,
-            key,
-            &Attrs::new()
-                .family(Family::Name(&self.family))
-                .weight(Weight::BOLD),
-        );
+        self.shape_keystroke(key);
         let Some(line) = self.keystroke.layout_runs().next() else {
             return;
         };
@@ -548,6 +570,29 @@ impl Rasterizer {
     }
 }
 
+fn load_key_icons(
+    buffer: &mut Buffer,
+    fonts: &mut FontSystem,
+    family: &str,
+    fallback: Option<&str>,
+) -> HashMap<char, (&'static str, AttrsOwned)> {
+    KEY_ICONS
+        .into_iter()
+        .filter_map(|(key, icon)| {
+            std::iter::once(family).chain(fallback).find_map(|name| {
+                let family = Family::Name(name);
+                let attrs = Attrs::new().family(family).weight(Weight::BOLD);
+                shape_in_family(buffer, fonts, icon, &attrs);
+                if !uses_family(buffer, fonts, family) {
+                    return None;
+                }
+                let weight = buffer.layout_runs().next()?.glyphs.first()?.font_weight;
+                Some((key, (icon, AttrsOwned::new(&attrs.weight(weight)))))
+            })
+        })
+        .collect()
+}
+
 fn shape_in_family(buffer: &mut Buffer, fonts: &mut FontSystem, text: &str, attrs: &Attrs<'_>) {
     buffer.set_text(text, attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(fonts, false);
@@ -755,6 +800,46 @@ fn blend_glyph(
 mod tests {
     use super::*;
     use rmpv::ext::to_value;
+
+    #[test]
+    #[ignore = "requires Menlo and an installed Nerd Font with the overlay icons"]
+    fn keystroke_icons_use_the_nerd_font_or_unicode() -> io::Result<()> {
+        let mut rasterizer = Rasterizer::new(12, 24, 19.0, Some(Path::new("Menlo")), None)?;
+        let key = "a ⌃⌫ ⏎ ␣ ⇥ ⇤";
+        let icon_family = rasterizer.icon_family.clone().unwrap();
+        rasterizer.shape_keystroke(key);
+        let line = &rasterizer.keystroke.lines[0];
+        assert_eq!(line.text(), "a ⌃\u{f0b5c} \u{ebea} ␣ ⇥ ⇤");
+        for glyph in rasterizer
+            .keystroke
+            .layout_runs()
+            .flat_map(|run| run.glyphs)
+        {
+            let text = &line.text()[glyph.start..glyph.end];
+            if KEY_ICONS.iter().any(|&(_, icon)| text == icon) {
+                assert_ne!(glyph.glyph_id, 0, "{text} is missing");
+                let face = rasterizer.fonts.db().face(glyph.font_id).unwrap();
+                assert!(face.families.iter().any(|(name, _)| *name == icon_family));
+            }
+        }
+
+        rasterizer.key_icons = load_key_icons(
+            &mut rasterizer.keystroke,
+            &mut rasterizer.fonts,
+            &rasterizer.family,
+            None,
+        );
+        rasterizer.shape_keystroke(key);
+        assert_eq!(rasterizer.keystroke.lines[0].text(), key);
+        assert!(
+            rasterizer
+                .keystroke
+                .layout_runs()
+                .flat_map(|run| run.glyphs)
+                .all(|glyph| glyph.glyph_id != 0)
+        );
+        Ok(())
+    }
 
     #[test]
     fn transparent_padding_does_not_count_as_overflow() {

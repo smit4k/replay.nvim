@@ -38,7 +38,7 @@ impl KeySequence {
         if self.keys.len() == MAX_SEQUENCE_KEYS {
             self.keys.remove(0);
         }
-        self.keys.push(key);
+        self.keys.push(legacy_key_symbol(&key).unwrap_or(key));
         self.label = self.keys.join(" ");
         self.last_press_ns = Some(timestamp_ns);
     }
@@ -48,6 +48,27 @@ impl KeySequence {
             .filter(|&last| timestamp_ns - last < KEY_IDLE_NS)
             .map(|_| self.label.as_str())
     }
+}
+
+fn legacy_key_symbol(key: &str) -> Option<String> {
+    if key == "Shift+Tab" {
+        return Some("⇤".into());
+    }
+    let mut name = key;
+    while let Some(rest) = ["Ctrl+", "Shift+", "Alt+", "Super+", "Meta+", "⌃", "⌥", "⌘"]
+        .into_iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+    {
+        name = rest;
+    }
+    let symbol = match name {
+        "Backspace" => "⌫",
+        "Enter" | "kEnter" => "⏎",
+        "Esc" | "Escape" => "⎋",
+        "Tab" => "⇥",
+        _ => return None,
+    };
+    Some(format!("{}{symbol}", &key[..key.len() - name.len()]))
 }
 
 #[derive(Default, Deserialize)]
@@ -294,8 +315,8 @@ mod tests {
         keys.push(200_000_000, "w".into());
         assert_eq!(keys.label_at(1_199_999_999), Some("d i w"));
         assert_eq!(keys.label_at(1_200_000_000), None);
-        keys.push(1_200_000_000, "Esc".into());
-        assert_eq!(keys.label_at(1_200_000_000), Some("Esc"));
+        keys.push(1_200_000_000, "⎋".into());
+        assert_eq!(keys.label_at(1_200_000_000), Some("⎋"));
     }
 
     #[test]
@@ -305,6 +326,26 @@ mod tests {
             keys.push(0, key.into());
         }
         assert_eq!(keys.label_at(0), Some("c d e f g h Ctrl+W v"));
+    }
+
+    #[test]
+    fn legacy_keys_use_overlay_symbols() {
+        let mut keys = KeySequence::default();
+        for key in [
+            "Backspace",
+            "⌘kEnter",
+            "Ctrl+Shift+Tab",
+            "Shift+Tab",
+            "Esc",
+            "Ctrl+Escape",
+            "iEnter",
+        ] {
+            keys.push(0, key.into());
+        }
+        assert_eq!(
+            keys.label_at(0),
+            Some("⌫ ⌘⏎ Ctrl+Shift+⇥ ⇤ ⎋ Ctrl+⎋ iEnter")
+        );
     }
 
     #[test]
