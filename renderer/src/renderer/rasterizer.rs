@@ -8,7 +8,7 @@ use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, PhysicalGlyph, Shaping, Style, SwashCache,
     SwashContent, SwashImage, Weight, Wrap, fontdb,
 };
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
+use tiny_skia::{Color, FillRule, IntRect, Paint, PathBuilder, Pixmap, Rect, Transform};
 
 use super::headless_nvim::{Cell, CursorShape, Grid, Highlight};
 
@@ -29,7 +29,7 @@ pub struct Rasterizer {
     buffer: Buffer,
     keystroke: Buffer,
     swash: SwashCache,
-    glyphs: HashMap<(Arc<str>, bool, bool), Vec<PhysicalGlyph>>,
+    glyphs: HashMap<(Arc<str>, bool, bool, u32), Vec<PhysicalGlyph>>,
     baseline: f32,
     cell_width: u32,
     cell_height: u32,
@@ -109,11 +109,9 @@ impl Rasterizer {
                     io::Error::new(io::ErrorKind::NotFound, "no usable renderer font found")
                 })?,
         };
-        let icon_family = if family.contains("Nerd Font") {
-            None
-        } else {
-            nerd.or_else(|| installed("Symbols Nerd Font Mono"))
-        };
+        let icon_family = nerd
+            .or_else(|| installed("Symbols Nerd Font Mono"))
+            .filter(|icons| *icons != family);
 
         let mut buffer = Buffer::new(&mut fonts, Metrics::new(font_size, cell_height as f32));
         buffer.borrow_with(&mut fonts).set_wrap(Wrap::None);
@@ -263,15 +261,14 @@ impl Rasterizer {
 
         self.keystroke
             .set_metrics(Metrics::new(30.0 * scale, text_height));
-        self.keystroke.set_text(
+        shape_in_family(
+            &mut self.keystroke,
+            &mut self.fonts,
             key,
             &Attrs::new()
                 .family(Family::Name(&self.family))
                 .weight(Weight::BOLD),
-            Shaping::Advanced,
-            None,
         );
-        self.keystroke.shape_until_scroll(&mut self.fonts, false);
         let Some(line) = self.keystroke.layout_runs().next() else {
             return;
         };
@@ -340,38 +337,14 @@ impl Rasterizer {
     fn draw_cell(&mut self, cell: &Cell, highlight: Highlight, bounds: Rect) {
         let foreground = highlight.foreground.unwrap_or(0xff_ff_ff);
         if !cell.text.trim().is_empty() {
-            let glyphs = self
-                .glyphs
-                .entry((cell.text.clone(), highlight.bold, highlight.italic))
-                .or_insert_with(|| {
-                    let icon = cell.text.chars().next().is_some_and(|ch| {
-                        matches!(ch as u32, 0xe000..=0xf8ff | 0xf0000..=0xffffd | 0x100000..=0x10fffd)
-                    });
-                    let family = if icon {
-                        self.icon_family.as_deref().unwrap_or(&self.family)
-                    } else {
-                        &self.family
-                    };
-                    let attrs = Attrs::new()
-                        .family(Family::Name(family))
-                        .weight(if highlight.bold {
-                            Weight::BOLD
-                        } else {
-                            Weight::NORMAL
-                        })
-                        .style(if highlight.italic {
-                            Style::Italic
-                        } else {
-                            Style::Normal
-                        });
-                    let mut shaping = self.buffer.borrow_with(&mut self.fonts);
-                    shaping.set_text(&cell.text, &attrs, Shaping::Advanced, None);
-                    shaping
-                        .layout_runs()
-                        .flat_map(|line| line.glyphs.iter())
-                        .map(|glyph| glyph.physical((0.0, self.baseline), 1.0))
-                        .collect()
-                });
+            let width = bounds.width() as u32;
+            let key = (cell.text.clone(), highlight.bold, highlight.italic, width);
+            let glyphs = if let Some(glyphs) = self.glyphs.get(&key) {
+                glyphs
+            } else {
+                let glyphs = self.fit_cell(&cell.text, highlight, width);
+                self.glyphs.entry(key).or_insert(glyphs)
+            };
             for glyph in glyphs {
                 if let Some(image) = self.swash.get_image(&mut self.fonts, glyph.cache_key) {
                     blend_glyph(&mut self.pixmap, bounds, glyph, image, foreground);
@@ -402,6 +375,93 @@ impl Rasterizer {
                 fill_rect(&mut self.pixmap, line, foreground, 255);
             }
         }
+    }
+
+    fn fit_cell(&mut self, text: &str, highlight: Highlight, width: u32) -> Vec<PhysicalGlyph> {
+        let Some(cell) = IntRect::from_xywh(0, 0, width, self.cell_height) else {
+            return Vec::new();
+        };
+        let ch = text.chars().next().map_or(0, u32::from);
+        let icon = matches!(ch, 0xe000..=0xf8ff | 0xf0000..=0xffffd | 0x100000..=0x10fffd);
+        // Box drawing, blocks, and Powerline separators deliberately meet the cell edges.
+        let joins_cells = matches!(ch, 0x2500..=0x259f | 0xe0b0..=0xe0d7);
+        let attrs = Attrs::new()
+            .family(Family::Name(&self.family))
+            .weight(if highlight.bold {
+                Weight::BOLD
+            } else {
+                Weight::NORMAL
+            })
+            .style(if highlight.italic {
+                Style::Italic
+            } else {
+                Style::Normal
+            });
+        shape_in_family(&mut self.buffer, &mut self.fonts, text, &attrs);
+
+        let mut scale = 1.0;
+        let mut glyphs = physical_glyphs(&self.buffer, self.baseline, scale);
+        let mut ink = (!joins_cells)
+            .then(|| glyph_ink(&glyphs, &mut self.fonts, &mut self.swash, cell))
+            .flatten();
+        if icon && let Some(fallback) = &self.icon_family {
+            let missing = !uses_family(&self.buffer, &self.fonts, attrs.family);
+            let oversized =
+                ink.is_some_and(|ink| ink.width() > width || ink.height() > cell.height());
+            let fallback = Family::Name(fallback);
+            if missing || oversized {
+                shape_in_family(
+                    &mut self.buffer,
+                    &mut self.fonts,
+                    text,
+                    &attrs.clone().family(fallback),
+                );
+                let candidate = physical_glyphs(&self.buffer, self.baseline, scale);
+                let candidate_ink = (!joins_cells)
+                    .then(|| glyph_ink(&candidate, &mut self.fonts, &mut self.swash, cell))
+                    .flatten();
+                if uses_family(&self.buffer, &self.fonts, fallback)
+                    && (missing
+                        || candidate_ink.is_some_and(|ink| {
+                            ink.width() <= width && ink.height() <= cell.height()
+                        }))
+                {
+                    glyphs = candidate;
+                    ink = candidate_ink;
+                } else {
+                    shape_in_family(&mut self.buffer, &mut self.fonts, text, &attrs);
+                }
+            }
+        }
+
+        // shortcut: a fixed-size bitmap may resist rescaling, keep the cell clip after a few attempts.
+        for attempt in 0..=4 {
+            let Some(bounds) = ink.filter(|bounds| !cell.contains(bounds)) else {
+                break;
+            };
+            if bounds.width() <= width && bounds.height() <= cell.height() {
+                let x = if icon {
+                    (cell.right() - bounds.width() as i32) / 2 - bounds.left()
+                } else {
+                    0.clamp(-bounds.left(), cell.right() - bounds.right())
+                };
+                let y = 0.clamp(-bounds.top(), cell.bottom() - bounds.bottom());
+                for glyph in &mut glyphs {
+                    glyph.x += x;
+                    glyph.y += y;
+                }
+                break;
+            }
+            if attempt == 4 {
+                break;
+            }
+            scale *= (width as f32 / bounds.width() as f32)
+                .min(cell.height() as f32 / bounds.height() as f32)
+                .min(0.95);
+            glyphs = physical_glyphs(&self.buffer, self.baseline, scale);
+            ink = glyph_ink(&glyphs, &mut self.fonts, &mut self.swash, cell);
+        }
+        glyphs
     }
 
     fn draw_cursor(&mut self, grid: &Grid, elapsed: Duration) {
@@ -488,28 +548,132 @@ impl Rasterizer {
     }
 }
 
+fn shape_in_family(buffer: &mut Buffer, fonts: &mut FontSystem, text: &str, attrs: &Attrs<'_>) {
+    buffer.set_text(text, attrs, Shaping::Advanced, None);
+    buffer.shape_until_scroll(fonts, false);
+    // Cosmic Text can skip the configured family when the requested weight is unavailable.
+    if !uses_family(buffer, fonts, attrs.family)
+        && let Some(face) = fonts
+            .db()
+            .query(&fontdb::Query {
+                families: &[attrs.family],
+                style: attrs.style,
+                weight: attrs.weight,
+                stretch: attrs.stretch,
+            })
+            .and_then(|id| fonts.db().face(id))
+        && face.weight != attrs.weight
+    {
+        let (id, weight) = (face.id, face.weight);
+        if fonts.get_font(id, weight).is_some_and(|font| {
+            let charmap = font.as_swash().charmap();
+            text.chars().all(|ch| charmap.map(ch) != 0)
+        }) {
+            buffer.set_text(text, &attrs.clone().weight(weight), Shaping::Advanced, None);
+            buffer.shape_until_scroll(fonts, false);
+        }
+    }
+}
+
+fn uses_family(buffer: &Buffer, fonts: &FontSystem, family: Family<'_>) -> bool {
+    let name = fonts.db().family_name(&family);
+    let mut glyphs = buffer.layout_runs().flat_map(|line| line.glyphs).peekable();
+    glyphs.peek().is_some()
+        && glyphs.all(|glyph| {
+            glyph.glyph_id != 0
+                && fonts
+                    .db()
+                    .face(glyph.font_id)
+                    .is_some_and(|face| face.families.iter().any(|(family, _)| family == name))
+        })
+}
+
+fn physical_glyphs(buffer: &Buffer, baseline: f32, scale: f32) -> Vec<PhysicalGlyph> {
+    buffer
+        .layout_runs()
+        .flat_map(|line| line.glyphs)
+        .map(|glyph| glyph.physical((0.0, baseline), scale))
+        .collect()
+}
+
+fn glyph_ink(
+    glyphs: &[PhysicalGlyph],
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    cell: IntRect,
+) -> Option<IntRect> {
+    let mut ink: Option<IntRect> = None;
+    for glyph in glyphs {
+        let Some(image) = swash.get_image(fonts, glyph.cache_key) else {
+            continue;
+        };
+        let x = glyph.x + image.placement.left;
+        let y = glyph.y - image.placement.top;
+        let Some(mut bounds) =
+            IntRect::from_xywh(x, y, image.placement.width, image.placement.height)
+        else {
+            continue;
+        };
+        if !cell.contains(&bounds) {
+            // Swash can pad a bitmap with transparent edge pixels.
+            let (stride, alpha) = match image.content {
+                SwashContent::Mask => (1, 0),
+                SwashContent::Color => (4, 3),
+                SwashContent::SubpixelMask => continue,
+            };
+            let width = bounds.width() as usize;
+            let (mut left, mut top, mut right, mut bottom) =
+                (bounds.right(), bounds.bottom(), x, y);
+            for (i, pixel) in image.data.chunks_exact(stride).enumerate() {
+                if pixel[alpha] != 0 {
+                    let px = x + (i % width) as i32;
+                    let py = y + (i / width) as i32;
+                    left = left.min(px);
+                    top = top.min(py);
+                    right = right.max(px + 1);
+                    bottom = bottom.max(py + 1);
+                }
+            }
+            let Some(visible) = IntRect::from_ltrb(left, top, right, bottom) else {
+                continue;
+            };
+            bounds = visible;
+        }
+        ink = match ink {
+            Some(ink) => IntRect::from_ltrb(
+                ink.left().min(bounds.left()),
+                ink.top().min(bounds.top()),
+                ink.right().max(bounds.right()),
+                ink.bottom().max(bounds.bottom()),
+            ),
+            None => Some(bounds),
+        };
+    }
+    ink
+}
+
 fn font_baseline(
     buffer: &mut Buffer,
     fonts: &mut FontSystem,
     family: &str,
     cell_width: Option<u32>,
 ) -> f32 {
-    let mut shaping = buffer.borrow_with(fonts);
-    shaping.set_text(
+    shape_in_family(
+        buffer,
+        fonts,
         "M",
         &Attrs::new().family(Family::Name(family)),
-        Shaping::Advanced,
-        None,
     );
     if let Some(width) = cell_width
-        && let Some(advance) = shaping.layout_runs().next().map(|line| line.line_w)
+        && let Some(advance) = buffer.layout_runs().next().map(|line| line.line_w)
         && advance > 0.0
     {
-        let metrics = shaping.metrics();
+        let metrics = buffer.metrics();
         let size = (metrics.font_size * width as f32 / advance).min(metrics.line_height);
-        shaping.set_metrics(Metrics::new(size, metrics.line_height));
+        buffer.set_metrics(Metrics::new(size, metrics.line_height));
+        buffer.shape_until_scroll(fonts, false);
     }
-    shaping
+    buffer
         .layout_runs()
         .next()
         .map_or(0.0, |line| line.line_y.round())
@@ -591,6 +755,119 @@ fn blend_glyph(
 mod tests {
     use super::*;
     use rmpv::ext::to_value;
+
+    #[test]
+    fn transparent_padding_does_not_count_as_overflow() {
+        let mut fonts = FontSystem::new_with_locale_and_db("en".into(), fontdb::Database::new());
+        let mut swash = SwashCache::new();
+        let (cache_key, x, y) = cosmic_text::CacheKey::new(
+            fontdb::ID::dummy(),
+            1,
+            16.0,
+            (0.0, 0.0),
+            Weight::NORMAL,
+            cosmic_text::CacheKeyFlags::empty(),
+        );
+        let image = SwashImage {
+            placement: cosmic_text::Placement {
+                left: -1,
+                top: 1,
+                width: 4,
+                height: 2,
+            },
+            content: SwashContent::Mask,
+            data: vec![0, 0, 0, 0, 0, 128, 128, 0],
+            ..Default::default()
+        };
+        swash.image_cache.insert(cache_key, Some(image));
+        let glyph = PhysicalGlyph { cache_key, x, y };
+        let cell = IntRect::from_xywh(0, 0, 2, 1).unwrap();
+        assert_eq!(
+            glyph_ink(&[glyph], &mut fonts, &mut swash, cell),
+            Some(cell)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Liga SFMono Nerd Font and JetBrainsMono Nerd Font Mono"]
+    fn sfmono_glyphs_fit_their_cell_spans() -> io::Result<()> {
+        let mut rasterizer = Rasterizer::new(
+            14,
+            28,
+            22.65,
+            Some(Path::new("Liga SFMono Nerd Font")),
+            None,
+        )?;
+        let icon = "\u{f002}";
+        let mut grid = Grid::default();
+        grid.apply_redraw(
+            &to_value((
+                ("grid_resize", (1, 7, 1)),
+                ("hl_attr_define", (1, HashMap::from([("italic", true)]))),
+                ("hl_attr_define", (2, HashMap::from([("bold", true)]))),
+                (
+                    "grid_line",
+                    (
+                        1,
+                        0,
+                        0,
+                        [
+                            (icon, 0),
+                            ("f", 1),
+                            (icon, 0),
+                            ("", 0),
+                            ("界", 0),
+                            ("", 0),
+                            ("N", 2),
+                        ],
+                    ),
+                ),
+                ("flush",),
+            ))
+            .map_err(io::Error::other)?,
+        )?;
+        rasterizer.render(&grid, Duration::ZERO, None, true)?;
+
+        for (text, bold, italic, width, family) in [
+            (icon, false, false, 14, Some("JetBrainsMono Nerd Font Mono")),
+            ("f", false, true, 14, Some("Liga SFMono Nerd Font")),
+            (icon, false, false, 28, Some("Liga SFMono Nerd Font")),
+            ("界", false, false, 28, None),
+            ("N", true, false, 14, Some("Liga SFMono Nerd Font")),
+        ] {
+            let glyphs = &rasterizer.glyphs[&(Arc::from(text), bold, italic, width)];
+            let cell = IntRect::from_xywh(0, 0, width, 28).unwrap();
+            assert!(
+                glyph_ink(glyphs, &mut rasterizer.fonts, &mut rasterizer.swash, cell)
+                    .is_some_and(|ink| cell.contains(&ink)),
+                "{text} extends beyond its {width}px cell"
+            );
+            if let Some(family) = family {
+                assert!(
+                    glyphs.iter().all(|glyph| {
+                        rasterizer
+                            .fonts
+                            .db()
+                            .face(glyph.cache_key.font_id)
+                            .unwrap()
+                            .families
+                            .iter()
+                            .any(|(name, _)| name == family)
+                    }),
+                    "{text} should use {family}"
+                );
+            }
+        }
+        rasterizer.icon_family = None;
+        let glyphs = rasterizer.fit_cell(icon, Highlight::default(), 14);
+        let cell = IntRect::from_xywh(0, 0, 14, 28).unwrap();
+        assert!(
+            glyph_ink(&glyphs, &mut rasterizer.fonts, &mut rasterizer.swash, cell)
+                .is_some_and(|ink| cell.contains(&ink)),
+            "the original icon should fit when a fallback is unavailable"
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires an installed monospace font"]
