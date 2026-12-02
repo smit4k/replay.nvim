@@ -7,7 +7,7 @@
 
 ## Install with lazy.nvim
 
-Use Neovim 0.10 or later and a Rust toolchain to build the sidecar. For video export, install FFmpeg with `libx264` for MP4 or `ffv1` for MKV, and make sure `nvim` and `ffmpeg` are on your `PATH`.
+Use Neovim 0.10 or later and a Rust toolchain to build the sidecar. For video export, install FFmpeg with `libx264` for software MP4 encoding or `ffv1` for MKV, and make sure `nvim` and `ffmpeg` are on your `PATH`.
 
 ```lua
 return {
@@ -47,6 +47,8 @@ With `nvim-notify`, `:ReplayRender` opens a persistent notification and updates 
 Video export defaults to 1920 × 1080 at 60 fps. Set `opts = { render = { height = 1440 } }` for 2560 × 1440 output. `render.height` accepts 1080, 1440, or 2160 and takes precedence over `render.scale`. `render.scale = 2` also selects 3840 × 2160.
 
 Use `.mp4` for H.264 or `.mkv` for lossless FFV1. Wait for the save notification before closing Neovim. Existing output files are protected.
+
+On Linux and Windows, MP4 recording and export prefer hardware H.264 when FFmpeg can initialize it. Replay tries NVENC on both platforms, VA-API on Linux, and AMF or Quick Sync on Windows. It falls back to `libx264` when hardware is unavailable. macOS uses `libx264` for MP4.
 
 The renderer prefers an installed monospace Nerd Font. Set `opts = { render = { font = "JetBrainsMono Nerd Font Mono" } }` to pick an installed family, or use an absolute path to a font file.
 

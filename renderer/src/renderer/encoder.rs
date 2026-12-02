@@ -8,6 +8,10 @@ use tempfile::TempDir;
 use super::rasterizer::RgbaFrame;
 use super::rgba_pipe;
 
+mod hardware;
+
+use hardware::HardwareEncoder;
+
 /// Streams timestamped RGBA frames to FFmpeg for constant-rate output.
 pub struct VideoEncoder {
     child: Child,
@@ -30,46 +34,9 @@ impl VideoEncoder {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "invalid frame size or rate")
             })?;
-        let mut ffmpeg = Command::new("ffmpeg");
-        ffmpeg.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-n",
-            "-xerror",
-            "-f",
-            "matroska",
-            "-i",
-            "pipe:0",
-        ]);
-        let pixel_format = match path.extension().and_then(|ext| ext.to_str()) {
-            Some(ext) if ext.eq_ignore_ascii_case("mp4") => {
-                let pixel_format = if width.is_multiple_of(2) && height.is_multiple_of(2) {
-                    "yuv420p"
-                } else {
-                    "yuv444p"
-                };
-                ffmpeg.args([
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-pix_fmt",
-                    pixel_format,
-                    "-crf",
-                    "16",
-                    "-movflags",
-                    "+faststart",
-                    "-f",
-                    "mp4",
-                ]);
-                pixel_format
-            }
-            Some(ext) if ext.eq_ignore_ascii_case("mkv") => {
-                ffmpeg.args(["-c:v", "ffv1", "-pix_fmt", "bgra", "-f", "matroska"]);
-                "bgra"
-            }
+        let is_mp4 = match path.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("mp4") => true,
+            Some(ext) if ext.eq_ignore_ascii_case("mkv") => false,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -77,7 +44,6 @@ impl VideoEncoder {
                 ));
             }
         };
-        ffmpeg.args(["-vf", &format!("format={pixel_format},fps={fps}")]);
         let destination = std::path::absolute(path)?;
         if destination.try_exists()? {
             return Err(io::Error::new(
@@ -94,6 +60,52 @@ impl VideoEncoder {
         let scratch = tempfile::Builder::new()
             .prefix(".replay-render-")
             .tempdir_in(parent)?;
+        let even_dimensions = width.is_multiple_of(2) && height.is_multiple_of(2);
+        let hardware = if is_mp4 && even_dimensions {
+            HardwareEncoder::detect(width, height, fps)
+        } else {
+            None
+        };
+        let mut ffmpeg = ffmpeg_command();
+        if let Some(encoder) = &hardware {
+            encoder.set_device(&mut ffmpeg);
+        }
+        ffmpeg.args(["-f", "matroska", "-i", "pipe:0"]);
+        if is_mp4 {
+            if let Some(encoder) = hardware {
+                encoder.set_output(&mut ffmpeg, fps);
+            } else {
+                let pixel_format = if even_dimensions {
+                    "yuv420p"
+                } else {
+                    "yuv444p"
+                };
+                ffmpeg.args([
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-pix_fmt",
+                    pixel_format,
+                    "-crf",
+                    "16",
+                    "-vf",
+                    &format!("format={pixel_format},fps={fps}"),
+                ]);
+            }
+            ffmpeg.args(["-movflags", "+faststart", "-f", "mp4"]);
+        } else {
+            ffmpeg.args([
+                "-c:v",
+                "ffv1",
+                "-pix_fmt",
+                "bgra",
+                "-f",
+                "matroska",
+                "-vf",
+                &format!("format=bgra,fps={fps}"),
+            ]);
+        }
         let child = ffmpeg
             .arg(scratch.path().join("video"))
             .stdin(Stdio::piped())
@@ -165,6 +177,19 @@ impl VideoEncoder {
         // Publish only a finalized video, without replacing an export from another process.
         fs::hard_link(self.scratch.path().join("video"), &self.destination)
     }
+}
+
+fn ffmpeg_command() -> Command {
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-n",
+        "-xerror",
+    ]);
+    ffmpeg
 }
 
 impl Drop for VideoEncoder {
